@@ -23,6 +23,7 @@ import { createSolids } from './solid.js';
 import { drawLEDs, cleanGuide, guidePlayer } from './drawing.js';
 import { projectionControl } from './projection.js';
 import { fitControl, cleanFits } from './flat-fit.js';
+import { loadHuePalettes, byGroup, paletteFor, backgroundOf } from './hue-palettes.js';
 
 const Compose = window.Compose;
 const { LEDPaint, Projection } = window;
@@ -890,6 +891,50 @@ export function createWizard(host) {
     $('#wz-rotate').disabled = show;
   }
 
+  // "Hue palette": the colors of a Hue scene for the selected layer, and if asked its background too. The scene
+  // chosen last for a layer is shown while it is selected (it is not part of the effect).
+  const huePicked = new WeakMap();
+  function huePalette(L, ty) {
+    const sel = el('select', { id: 'wz-hue-palette' });
+    sel.setAttribute('aria-label', 'Hue palette');
+    const none = el('option', { value: '', textContent: 'Choose a Hue scene…' });
+    sel.append(none);
+    const withBase = el('input', { type: 'checkbox', checked: !!wz.hueBase });
+    withBase.addEventListener('change', () => { wz.hueBase = withBase.checked; });
+    const shown = el('div', { className: 'wz-swatches wz-hue-shown' });
+    shown.setAttribute('aria-hidden', 'true');
+    const kids = [el('div', { className: 'wz-field' }, el('div', { className: 'setting-head' }, el('label', { htmlFor: 'wz-hue-palette', textContent: 'Scene' }), sel), shown),
+      el('label', { className: 'wz-field check' }, withBase, el('span', { textContent: 'Also set the background' }))];
+    const showColors = (scene) => {
+      shown.textContent = '';
+      for (const c of scene ? scene.colors : []) { const dot = el('span'); dot.style.background = c; shown.append(dot); }
+    };
+    sel.disabled = true;
+    loadHuePalettes().then((scenes) => {
+      if (!wz.comp || wz.comp.layers[wz.sel] !== L) { return; }
+      if (!scenes.length) { none.textContent = 'Hue palettes could not be loaded'; return; }
+      const picked = huePicked.get(L);
+      for (const [group, list] of byGroup(scenes)) {
+        const g = el('optgroup', { label: group });
+        for (const s of list) { g.append(el('option', { value: s.name, textContent: s.name, selected: s.name === picked })); }
+        sel.append(g);
+      }
+      sel.disabled = false;
+      showColors(scenes.find((s) => s.name === picked));
+      sel.addEventListener('change', () => {
+        const scene = scenes.find((s) => s.name === sel.value);
+        if (!scene) { return; }
+        huePicked.set(L, scene.name);
+        Object.assign(L.colors, paletteFor(scene, colorsShown(ty, L).map((c) => c.key)));
+        if (withBase.checked) { wz.comp.base = backgroundOf(scene); }
+        repaintBars();
+        changed(true);
+        drawInspector();
+      });
+    });
+    return section('Hue palette', ...kids);
+  }
+
   function drawInspector() {
     const box = $('#wz-inspector'), comp = wz.comp, L = comp.layers[wz.sel];
     if (L !== wz.inspected) { box.scrollTop = 0; }
@@ -936,6 +981,7 @@ export function createWizard(host) {
         })));
       }
       if (colorsShown(ty, L).length) {
+        box.append(huePalette(L, ty));
         box.append(section('Colors', ...colorsShown(ty, L).map((c) => colorField(c.label, L.colors[c.key] || c.def, (v) => { L.colors[c.key] = v; repaintBars(); changed(); }))));
       }
       const options = ty.params.filter(p => p !== style && !Projection.replaces(L, p.key) &&

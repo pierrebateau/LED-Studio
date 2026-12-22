@@ -13,6 +13,7 @@
 
 - Every color now shows its **hex code** and the **R, G, B and W values sent to the lights**, calibrated for your white LED. Type either to choose a color.
 - A new row of **Hue colors**: the whites of the Hue light recipes (Nightlight to Energize, in kelvin) and popular Hue colors.
+- **Hue palette** for the selected layer: choose one of the 146 Hue scenes, by group, and the layer takes that scene's colors. Tick **Also set the background** to give the effect a dim background in the scene's first color too.
 
 ### New effects
 
