@@ -838,6 +838,61 @@ function frameRatePicker(scene, device) {
   return [el('label', { className: 'dev-fps' }, 'Frame rate', pick), warning, wifi];     // the signal is shown first (CSS order)
 }
 
+// The effects a Twinkly controller keeps in its own memory (put there by the Twinkly app or by LED Studio): read
+// when the box is opened, since asking takes a moment, and deleted one at a time.
+function storedEffectsBox(scene, device) {
+  const box = el('details', { className: 'dev-effects' });
+  const body = el('div', { className: 'dev-effects-body' });
+  box.append(el('summary', { textContent: 'Effects on this controller' }), body);
+  const say = (text, bad) => { body.textContent = ''; body.append(el('p', { className: 'dev-effects-note' + (bad ? ' bad' : ''), textContent: text })); };
+  async function send(path, extra) {
+    const res = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Scene': scene.id },
+      body: JSON.stringify(Object.assign({ target: device.target }, extra || {})) });
+    if (res.status === 409) { throw new Error('The device changed. Reload and try again.'); }
+    if (!res.ok) { throw new Error((await res.text()) || 'The controller did not answer.'); }
+    return res.json();
+  }
+  function show(got) {
+    body.textContent = '';
+    const used = got.capacity ? got.capacity - got.free : null;
+    const fps = device.fps || 20;
+    if (got.capacity) {
+      const meter = el('div', { className: 'dev-effects-meter' }, el('i', { style: `width: ${Math.min(100, Math.round(100 * used / got.capacity))}%` }));
+      body.append(meter, el('p', { className: 'dev-effects-note', textContent:
+        `${got.movies.length}${got.most ? ' of ' + got.most : ''} effects · ${got.free.toLocaleString()} of ${got.capacity.toLocaleString()} frames free (about ${Math.floor(got.free / fps)} s at ${fps} fps)` }));
+    }
+    if (!got.movies.length) { body.append(el('p', { className: 'dev-effects-note', textContent: 'No effects are kept on this controller.' })); return; }
+    const list = el('ul', { className: 'dev-effects-list' });
+    for (const m of got.movies) {
+      const tags = [];
+      if (m.studio === 'current') { tags.push(el('span', { className: 'tag', textContent: 'LED Studio', title: m.design ? `A copy of "${m.design}" as it is now` : '' })); }
+      if (m.studio === 'older') { tags.push(el('span', { className: 'tag old', textContent: 'LED Studio · older version', title: 'A copy of an LED Studio effect that has been changed or deleted since' })); }
+      if (m.playing) { tags.push(el('span', { className: 'tag on', textContent: 'Playing' })); }
+      const del = el('button', { type: 'button', textContent: 'Delete' });
+      del.setAttribute('aria-label', `Delete ${m.name} from ${device.name}`);
+      del.addEventListener('click', async () => {
+        const where = m.studio ? ' The effect itself stays in LED Studio.' : ' It is then gone from the Twinkly app too.';
+        if (!await ask(`Delete "${m.name}" from ${device.name}?${m.playing ? ' The lights switch off, as it is playing.' : ''}${where}`, { yes: 'Delete' })) { return; }
+        for (const b of list.querySelectorAll('button')) { b.disabled = true; }
+        del.textContent = 'Deleting…';
+        try { show(await send('api/device/effects/delete', { uniqueId: m.uniqueId })); }
+        catch (err) { say(err.message || 'That did not delete.', true); }
+      });
+      const length = m.seconds != null ? `${m.seconds} s · ${m.frames} frames at ${m.fps} fps` : `${m.frames} frames`;
+      list.append(el('li', {}, el('span', { className: 'name', textContent: m.name }), ...tags,
+        el('span', { className: 'len', textContent: length }), del));
+    }
+    body.append(list);
+  }
+  box.addEventListener('toggle', async () => {
+    if (!box.open) { return; }
+    say('Asking the controller…');
+    try { show(await send('api/device/effects')); }
+    catch (err) { say(err.message || 'The controller did not answer.', true); }
+  });
+  return box;
+}
+
 // The Devices page: every scene and the devices in it, each with a name of your own. These names are what the
 // Remote shows. Renaming a device changes this server's own files only; nothing is sent to the device.
 function drawDevices() {
@@ -911,6 +966,7 @@ function drawDevices() {
         el('span', { className: 'dev-info', textContent: `${d.leds.toLocaleString()} lights · ${d.type === 'hue' ? 'Hue area' : d.type === 'govee' ? 'Govee light' : d.kind} · ${String(d.ip).split('#')[0]}` }),
         d.online === false ? el('span', { className: 'dev-away', title: 'It is not answering. Check it is powered on and connected to WiFi; it is picked up again by itself when it comes back.', textContent: 'Not connected' }) : '',
         ...(rate ? frameRatePicker(s, rate) : [])));
+      if (rate) { card.append(storedEffectsBox(s, rate)); }
     }
     card.append(mapBox);
     box.append(card);

@@ -409,6 +409,22 @@ dl.about dd { margin: 0; overflow-wrap: anywhere; }
 .dev-wifi.level-weak .dev-wifi-bars i.on { background: var(--warn); }
 .dev-wifi.level-very-weak .dev-wifi-bars i.on { background: var(--bad); }
 .dev-wifi.level-weak, .dev-wifi.level-very-weak { color: var(--warn); }
+.dev-effects { margin: 6px 0 0 16px; font-size: 12.5px; color: var(--muted); }
+.dev-effects summary { cursor: pointer; padding: 4px 0; font-weight: 500; }
+.dev-effects-body { padding: 4px 0 8px; }
+.dev-effects-note { margin: 4px 0; }
+.dev-effects-note.bad { color: var(--bad); }
+.dev-effects-meter { height: 6px; max-width: 420px; border-radius: 3px; background: var(--line); overflow: hidden; margin-top: 4px; }
+.dev-effects-meter i { display: block; height: 100%; background: var(--mint); }
+.dev-effects-list { list-style: none; margin: 6px 0 0; padding: 0; max-width: 760px; }
+.dev-effects-list li { display: flex; align-items: center; gap: 8px; padding: 6px 0; border-top: 1px solid var(--line); }
+.dev-effects-list .name { color: var(--text); font-weight: 500; }
+.dev-effects-list .len { margin-left: auto; font-variant-numeric: tabular-nums; }
+.dev-effects-list .tag { padding: 1px 7px; border-radius: 8px; background: var(--line); font-size: 11.5px; }
+.dev-effects-list .tag.old { color: var(--warn); }
+.dev-effects-list .tag.on { color: var(--mint); }
+.dev-effects-list button { height: 30px; padding: 0 12px; border-radius: 9px; }
+.dev-effects-list button:disabled { opacity: .5; cursor: default; }
 #device-note { max-width: 860px; margin-top: 12px; color: var(--muted); font-size: 12.5px; min-height: 18px; }
 #device-note.good { color: var(--mint); }
 #device-note.bad { color: var(--bad); }

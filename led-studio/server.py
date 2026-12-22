@@ -2501,7 +2501,7 @@ class Front(BaseHTTPRequestHandler):
         else:
             # An explicit selection can disappear while an editor or camera is open.
             # Never redirect that work to the scene another tab happens to be controlling.
-            if (self.command == "POST" and path in SYNCED_ACTIONS + ("/api/hide", "/api/favorite", "/api/ends")
+            if (self.command == "POST" and path in SYNCED_ACTIONS + ("/api/hide", "/api/favorite", "/api/ends", "/api/store", "/api/unstore")
                     and not self.headers.get("X-Scene")):
                 self._send(409, {"error": "Reload the page and choose the lights again."})
                 return

@@ -48,13 +48,14 @@ import tempfile
 import threading
 import time
 import traceback
+import uuid
 import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
 import zlib
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -283,11 +284,11 @@ class Controller:
         self.down = False           # it did not answer last time; health() keeps trying it in the background
         self.wait = TIMEOUT
 
-    def _http(self, method, path, body=None, *, token=None):
+    def _http(self, method, path, body=None, *, token=None, content_type="application/json"):
         data = body if body is None or isinstance(body, bytes) else json.dumps(body).encode()
         req = urllib.request.Request("http://%s/xled/v1/%s" % (self.ip, path), data=data, method=method)
         if data is not None:
-            req.add_header("Content-Type", "application/json")
+            req.add_header("Content-Type", content_type)
         # Public requests (including the wizard's gestalt) never need an old session.
         if token:
             req.add_header("X-Auth-Token", token)
@@ -372,7 +373,7 @@ class Controller:
         note("%s (%s) signed in with POST login and POST verify (%s)" %
              (self.name, self.ip, "empty body" if empty_verify else "JSON"), detail=True)
 
-    def call(self, method, path, body=None, fresh=False, probe=False, test_pro=False):
+    def call(self, method, path, body=None, fresh=False, probe=False, test_pro=False, wait=None, content_type="application/json"):
         """One request, logging in first if needed and once more if the session has expired.
 
         A device that did not answer last time (unplugged, out of range) is not asked again from here: the call
@@ -385,21 +386,21 @@ class Controller:
         with self.lock:
             if self.down and not probe:                 # someone else found out while this call was waiting its turn
                 raise ControllerError("%s is not answering" % self.name)
-            self.wait = RETRY_TIMEOUT if probe else TIMEOUT
+            self.wait = wait or (RETRY_TIMEOUT if probe else TIMEOUT)
             began = time.monotonic()
             try:
                 if fresh or not self.token:
                     self._login(test_pro)
-                elif probe or method == "POST":
+                elif probe or method in ("POST", "DELETE"):
                     self._check_identity()
                 try:
-                    reply = self._http(method, path, body, token=self.token)
+                    reply = self._http(method, path, body, token=self.token, content_type=content_type)
                 except urllib.error.HTTPError as e:
                     if e.code != 401:
                         raise
                     note("%s (%s) answered %s %s with HTTP 401. Signing in again." % (self.name, self.ip, method, path), detail=True)
                     self._login(test_pro)
-                    reply = self._http(method, path, body, token=self.token)
+                    reply = self._http(method, path, body, token=self.token, content_type=content_type)
                 if self.down:
                     note("%s (%s) is answering again" % (self.name, self.ip))
                 self.down = False
@@ -547,6 +548,8 @@ class Controller:
         self.call("POST", "movies/current", {"id": self.stored_id(uid) if local_id is None else local_id})
         self.call("POST", "led/mode", {"mode": "movie"})
 
+    MOVIE_NAME = 15                                 # the controller keeps this many characters of a movie's name
+
     rssi = None             # the WiFi signal it last reported, in dBm (None: not asked, or it does not say)
     rssi_at = None          # time.monotonic() of that report
     rssi_logged = (None, None)   # (the value, when) last written to the log
@@ -576,6 +579,78 @@ class Controller:
         if self.rssi is None or self.rssi_at is None or time.monotonic() - self.rssi_at > SIGNAL_EVERY * 4:
             return None
         return self.rssi
+
+    def movie_room(self):
+        """What is stored on it: (the movies, frames still free, how many movies it can hold at most)."""
+        if self.gen1:
+            raise ControllerError("%s (Gen 1) cannot store effects." % self.name)
+        listed = self.call("GET", "movies")
+        movies = listed.get("movies") or []
+        free = listed.get("available_frames")
+        if not isinstance(free, int):
+            raise ControllerError("%s did not say how much room it has for effects." % self.name)
+        most = listed.get("max") if isinstance(listed.get("max"), int) else None
+        return movies, free, most
+
+    def movie_rate(self):
+        """The most frames a second the controller plays from its own memory: what it says in gestalt (13 on a
+        400-light Gen 2 string). Faster movies are stored whole but played wrong: long stretches of one colour."""
+        g = self.call("GET", "gestalt")
+        rates = [float(g[k]) for k in ("frame_rate", "measured_frame_rate") if isinstance(g.get(k), (int, float)) and g[k] > 0]
+        return max(1, int(min(rates))) if rates else 12      # 12: the Twinkly app's own movies, when it does not say
+
+    def store_movie(self, name, unique_id, data, frames, fps):
+        """Adds a movie to the effects kept on the controller itself, which it plays without this server. data is
+        frames * leds * bytes_per_led, in the same byte order as the live feed."""
+        if len(data) != frames * self.leds * self.bytes_per_led:
+            raise ControllerError("The effect does not match %s." % self.name)
+        # Off first, as the Twinkly app does (InstallMovieOnObjectUseCase). A controller that is shown frames
+        # while it takes a movie can say it has all of it and still play another movie's old frames in places.
+        if self.call("GET", "led/mode").get("mode") != "off":
+            self.set_mode("off")
+        self.call("POST", "movies/new", {"name": name[:self.MOVIE_NAME], "unique_id": unique_id,
+                                         "descriptor_type": "rgbw_raw" if self.bytes_per_led == 4 else "rgb_raw",
+                                         "leds_per_frame": self.leds, "frames_number": frames, "fps": fps})
+        # About 1.6 MB a minute of a 400-light string at 1 fps: allow a slow WiFi plenty of time.
+        reply = self.call("POST", "movies/full", bytes(data), wait=max(TIMEOUT, 15 + len(data) // 50000),
+                          content_type="application/octet-stream")
+        if reply.get("frames_number") not in (None, frames):
+            raise ControllerError("%s stored %s of the %d frames." % (self.name, reply.get("frames_number"), frames))
+
+    def delete_movie(self, unique_id):
+        """Deletes one movie kept on the controller, as the Twinkly app does: out of movie (or playlist) mode first,
+        then DELETE movies/<unique id>; the controller refuses (HTTP 412) while it plays from its own memory, and
+        for the movie it has as current.
+        A movie that was playing and is kept starts again. Returns False if it was not there."""
+        movies, _, _ = self.movie_room()
+        match = next((m for m in movies if str(m.get("unique_id", "")).upper() == unique_id.upper()), None)
+        if match is None:
+            return False
+        mode = self.call("GET", "led/mode")
+        playing, current = mode.get("mode"), str(mode.get("unique_id") or "").upper()
+        if playing != "off":                        # off first, as the Twinkly app does (DeleteMovieUseCase)
+            self.set_mode("off")
+        # The controller also refuses (HTTP 412) to delete its current movie, even with the lights off: make another
+        # one current first. Nothing shows, the lights are off.
+        chosen = str(self.call("GET", "movies/current").get("unique_id") or "").upper()
+        other = next((m for m in movies if m is not match and m.get("id") is not None), None)
+        if chosen == unique_id.upper() and other is not None:
+            self.call("POST", "movies/current", {"id": other["id"]})
+        try:
+            self.call("DELETE", "movies/" + match["unique_id"])
+        except ControllerError as e:
+            if "HTTP 412" in str(e) and chosen == unique_id.upper() and other is None:
+                raise ControllerError("%s will not delete the only effect it has left, as it is also its current one. "
+                                      "Store another effect on it first, or delete this one in the Twinkly app." % self.name) from e
+            if "HTTP 412" in str(e):
+                raise ControllerError("%s is busy and cannot delete effects right now. Switch the lights off and try again." % self.name) from e
+            raise
+        if playing == "movie" and current and current != unique_id.upper():
+            try:
+                self.play_stored(current)
+            except ControllerError as e:
+                note("%s: could not go back to the effect it was playing: %s" % (self.name, e))
+        return True
 
     def describe(self):
         """A line for the problem report: what the device says it is, asked just now."""
@@ -2775,7 +2850,11 @@ def get_state(redraw_only=False):
         # Keep basic controls available while the saved lists are being recovered.
         lists = []
         errors.append("Could not read playlists. Check playlists.json.")
+    # The effect playing can be kept on the Twinkly controllers themselves: the Remote offers it, and shows when it is.
+    storable = current in library_ids and store_blocked() is None
     return {"on": is_on, "current": current, "effects": effects, "problems": errors, "playlist": playlist,
+            "storable": storable, "stored_copy": movie_uid(current) if storable else None,
+            "removable": unstore_blocked() is None,         # effects kept on the lights can be deleted from here
             "version": SCENE.get("version", ""),
             "playingRevision": playing_revision(current),
             "transition": STREAMER.transition, "transitions": [t for t in TRANSITIONS if t in ("fade", "random") or t in QUEUES],
@@ -3697,6 +3776,215 @@ def play(uid, library=None, current=None):
         _, errors = on_all(start, CONTROLLERS[1:])
         _, lead_errors = on_all(start, CONTROLLERS[:1])
         return playback_result(errors + lead_errors, current)
+
+
+# ---------- keeping an LED Studio effect on the Twinkly controllers themselves ----------
+# A stored copy plays from the controller's own memory, without this server. The controllers only offer to delete
+# every stored effect at once (the Twinkly app's too), so this program adds effects and never deletes any.
+STORE_LOCK = threading.Lock()
+MOVIE_OVERHEAD = 8          # frames a controller uses beyond the movie's own (a 400-light Gen 2 used 5 for 8 frames)
+MOVIE_MARK = "4C454453"     # how the id of every copy LED Studio stores begins
+MOVIE_MARKS = {}            # uid -> ((size, mtime) of its frames, the stored copy's id), so the Remote's polls stay cheap
+
+
+def movie_uid(uid):
+    """The id a stored copy of an effect has on every controller of the scene: from the effect's frames and
+    settings, so an effect drawn again is never taken for the older copy already on the lights."""
+    try:
+        about = os.stat(os.path.join(LIBRARY, uid + ".bin"))
+        key = (about.st_size, about.st_mtime_ns)
+        known = MOVIE_MARKS.get(uid)
+        if known and known[0] == key:
+            return known[1]
+        mark = hashlib.sha256()
+        with open(os.path.join(LIBRARY, uid + ".json"), "rb") as f:
+            mark.update(f.read())
+        with open(os.path.join(LIBRARY, uid + ".bin"), "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                mark.update(chunk)
+    except OSError:
+        return None
+    # Begins with "LEDS" in hex, so a copy of an older version is still known as LED Studio's on the controller.
+    # "v2": copies stored before the controller's own rate was respected (some played wrong) count as older.
+    made = MOVIE_MARK + str(uuid.uuid5(uuid.NAMESPACE_URL, "led-studio:v2:%s:%s" % (uid.upper(), mark.hexdigest()))).upper()[8:]
+    MOVIE_MARKS[uid] = (key, made)
+    return made
+
+
+def share_preview(uid, movie):
+    """The picture of an LED Studio effect, also under the id of its copy on the lights, so the Remote shows the
+    stored copy with it. (The controllers keep no pictures; the Twinkly app's come from Twinkly's own cloud.)"""
+    try:
+        with open(os.path.join(PREVIEWS, uid.upper() + ".json"), "rb") as f:
+            picture = f.read()
+        install_design([(os.path.join(PREVIEWS, movie.upper() + ".json"), picture)])
+    except OSError as e:
+        note("The picture of %s could not be kept for its copy on the lights (%s)" % (uid, e.__class__.__name__), detail=True)
+
+
+def store_blocked():
+    """Why the effects of this scene cannot be kept on its lights, or None if they can."""
+    if not CONTROLLERS:
+        return "The lights have not been set up yet."
+    if any(c.kind != "twinkly" for c in CONTROLLERS):
+        return "Only Twinkly lights can keep effects of their own."
+    if any(getattr(c, "gen1", False) for c in CONTROLLERS):
+        return "Gen 1 Twinkly controllers cannot keep effects of their own."
+    if native_blocked():
+        return "Effects kept on the lights cannot keep excluded LEDs dark. Restore the excluded LEDs first."
+    return None
+
+
+def movie_frames(design, most=60):
+    """A design as a Twinkly movie needs it: a whole number of frames a second, at most `most` (what the
+    controllers play from memory). Returns (fps, frames, the frames of each controller). A design at another
+    rate is sampled again, blending neighbouring frames."""
+    fps = design["fps"]
+    whole = int(max(1, min(most, 60, round(fps))))
+    blocks = []
+    if abs(fps - whole) < 0.01:
+        count = design["frames"]
+        for ci, size in enumerate(FRAME_SIZES):
+            base = design["starts"][ci]
+            blocks.append(design["data"][base:base + size * count])
+    else:
+        count = max(1, int(round(design["frames"] * whole / fps)))
+        for ci in range(len(FRAME_SIZES)):
+            blocks.append(b"".join(Streamer.block(design, ci, f * fps / whole) for f in range(count)))
+    return whole, count, blocks
+
+
+@contextmanager
+def feed_held():
+    """With ACTION held: the feed stops while effects are written to or deleted from the controllers' memory, and
+    whatever it was playing (a design, or a playlist) carries on afterwards."""
+    with ACTION:
+        was = (STREAMER.current, STREAMER.playlist, STREAMER.seconds) if STREAMER.feeding() else None
+        if was:
+            STREAMER.stop(keep=True)
+        try:
+            yield
+        finally:
+            if was and was[0]:
+                problems = STREAMER.play(*was)
+                if problems:
+                    note("Could not carry on playing after writing to the lights: %s" % "; ".join(problems))
+
+
+def unstore_blocked():
+    """Why effects cannot be deleted from these lights, or None. (Excluded LEDs do not matter for deleting.)"""
+    if not CONTROLLERS or any(c.kind != "twinkly" or getattr(c, "gen1", False) for c in CONTROLLERS):
+        return "Effects can only be deleted from Twinkly Gen 2 lights."
+    return None
+
+
+def remove_from_lights(which):
+    """Deletes an effect kept on the controllers themselves: the stored copy of an LED Studio effect (its library
+    id), or an effect stored there by the Twinkly app (its own id). Returns the problems met."""
+    with STORE_LOCK:
+        problem = unstore_blocked()
+        if problem:
+            return [problem]
+        movie = movie_uid(which) if os.path.exists(os.path.join(LIBRARY, which + ".bin")) else which.upper()
+        if not movie:
+            return ["That effect is not on the lights."]
+        with feed_held():
+            found, errors = on_all(lambda c: c.delete_movie(movie))
+        if not errors and not any(found.values()):
+            return ["That effect is not on the lights."]
+        note("Deleted %s from %s%s" % (movie, ", ".join(c.name for c, gone in found.items() if gone) or "none",
+                                       "; problems: " + "; ".join(errors) if errors else ""))
+        return errors
+
+
+def stored_effects(body):
+    """What one controller of the scene keeps in its own memory, for LED Studio's Devices page: every effect with
+    its length and the room it takes, which ones are copies of LED Studio effects (and whether of the version in
+    the library now), and which one it is playing."""
+    with ACTION:
+        c = device_to_edit(body)
+    if c.kind != "twinkly" or getattr(c, "gen1", False):
+        raise StudioError("Only Twinkly Gen 2 controllers keep effects of their own.")
+    listed = c.call("GET", "movies")
+    mode = c.call("GET", "led/mode")
+    playing = str(mode.get("unique_id") or "").upper() if mode.get("mode") == "movie" else ""
+    ours = {}
+    for design in library_designs(include_stale=True):
+        made = movie_uid(design["id"])
+        if made:
+            ours[made] = design.get("name") or "LED Studio"
+    rows = []
+    for m in listed.get("movies") or []:
+        unique = str(m.get("unique_id") or "").upper()
+        frames, fps = int(m.get("frames_number") or 0), int(m.get("fps") or 0)
+        rows.append({"uniqueId": unique, "name": str(m.get("name") or "Unnamed"), "frames": frames, "fps": fps,
+                     "seconds": round(frames / fps, 1) if fps else None, "playing": unique == playing,
+                     "studio": ("current" if unique in ours else "older") if unique.startswith(MOVIE_MARK) else None,
+                     "design": ours.get(unique)})
+    return {"target": member_key(c), "movies": rows, "free": listed.get("available_frames"),
+            "capacity": listed.get("max_capacity"), "most": listed.get("max")}
+
+
+def delete_stored(body):
+    """Deletes one effect from one controller's memory (LED Studio's Devices page). Returns the list afterwards."""
+    unique = body.get("uniqueId")
+    if not isinstance(unique, str) or not DESIGN_ID.match(unique):
+        raise StudioError("Choose the effect again.")
+    with ACTION:
+        c = device_to_edit(body)
+    if c.kind != "twinkly" or getattr(c, "gen1", False):
+        raise StudioError("Only Twinkly Gen 2 controllers keep effects of their own.")
+    with STORE_LOCK, feed_held():
+        gone = c.delete_movie(unique)
+    note("%s: deleted the stored effect %s from LED Studio's Devices page%s" % (c.name, unique, "" if gone else " (it was not there)"))
+    return stored_effects(body)
+
+
+def store_on_lights(uid):
+    """Puts a copy of an LED Studio effect on every controller of the scene. Returns the problems met (none if it
+    is there now, also when it already was)."""
+    with STORE_LOCK:
+        problem = store_blocked()
+        if problem:
+            return [problem]
+        if not os.path.exists(os.path.join(LIBRARY, uid + ".bin")):
+            return ["Only LED Studio effects can be stored on the lights."]
+        try:
+            design = Streamer.load(uid)
+        except (OSError, ValueError) as e:
+            return ["This effect cannot be stored: %s" % e]
+        movie, name = movie_uid(uid), design_name(uid) or "LED Studio"
+        if movie is None:
+            return ["This effect cannot be stored: its files could not be read."]
+        rooms, errors = on_all(lambda c: c.movie_room())
+        if errors:
+            return errors
+        rates, errors = on_all(lambda c: c.movie_rate())
+        if errors:
+            return errors
+        fps, count, blocks = movie_frames(design, min(rates.values()))
+        todo = []
+        for ci, c in enumerate(CONTROLLERS):
+            movies, free, most = rooms[c]
+            if any(str(m.get("unique_id", "")).upper() == movie for m in movies):
+                continue
+            if most is not None and len(movies) >= most:
+                return ["%s already keeps %d effects, the most it can. Delete some in the Twinkly app first." % (c.name, most)]
+            if count + MOVIE_OVERHEAD > free:
+                return ["This effect needs room for %d frames (%d s at %d frames a second), but %s has room for %d (%d s). "
+                        "Delete effects in the Twinkly app, or make this one shorter." % (count, round(count / fps), fps, c.name, max(0, free - MOVIE_OVERHEAD), max(0, free - MOVIE_OVERHEAD) // fps)]
+            todo.append(c)
+        if not todo:
+            return []
+        began = time.monotonic()
+        with feed_held():
+            _, errors = on_all(lambda c: c.store_movie(name, movie, blocks[CONTROLLERS.index(c)], count, fps), todo)
+        if len(errors) < len(todo):
+            share_preview(uid, movie)
+        note("Stored \"%s\" on %s: %d frames at %d a second, in %d ms%s" % (
+            name, ", ".join(c.name for c in todo), count, fps, (time.monotonic() - began) * 1000,
+            "; problems: " + "; ".join(errors) if errors else ""))
+        return errors
 
 
 def power(turn_on, current=None):
@@ -6467,6 +6755,10 @@ def apply_action(path, body, current=None):
         return set_hidden(body["id"], body["on"])
     if path == "/api/favorite" and isinstance(body.get("id"), str) and DESIGN_ID.match(body["id"]) and isinstance(body.get("on"), bool):
         return set_favorite(body["id"], body["on"])
+    if path == "/api/store" and isinstance(body.get("id"), str) and DESIGN_ID.match(body["id"]):
+        return store_on_lights(body["id"])
+    if path == "/api/unstore" and isinstance(body.get("id"), str) and DESIGN_ID.match(body["id"]):
+        return remove_from_lights(body["id"])
     return None
 
 
@@ -6683,6 +6975,14 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(body, dict):
                     raise StudioError("Bad request.")
                 self._send(200, rename_device(body))
+            elif sub in ("api/device/effects", "api/device/effects/delete"):
+                try:
+                    body = json.loads((self._upload(4000) or b"").decode("utf-8"))
+                except (ValueError, UnicodeDecodeError):
+                    body = None
+                if not isinstance(body, dict):
+                    raise StudioError("Bad request.")
+                self._send(200, stored_effects(body) if sub == "api/device/effects" else delete_stored(body))
             elif sub == "api/device/spacing":
                 try:
                     body = json.loads((self._upload(4000) or b"").decode("utf-8"))

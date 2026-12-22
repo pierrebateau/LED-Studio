@@ -190,6 +190,10 @@
   #hero-fav { flex: none; width: 44px; height: 44px; border-radius: 12px; background: var(--panel-2); display: grid; place-items: center; }
   #hero-fav svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linejoin: round; }
   #hero-fav[aria-pressed="true"] svg { fill: currentColor; }
+  #hero-store { flex: none; width: 44px; height: 44px; border-radius: 12px; background: var(--panel-2); display: grid; place-items: center; }
+  #hero-store svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+  #hero-store[aria-pressed="true"] { color: var(--mint); }
+  #hero-store.busy { opacity: .5; }
 
   .bars { display: flex; flex-direction: column; gap: 8px; margin-bottom: 18px; }
   .bar { position: relative; }
@@ -446,6 +450,7 @@
       <h2 id="hero-name"></h2>
       <div class="hero-actions">
         <button type="button" id="hero-edit"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" aria-hidden="true"><path d="M5 7h7M16 7h3M5 12h3M12 12h7M5 17h9M18 17h1"/><circle cx="14" cy="7" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="16" cy="17" r="2"/></svg>Adjust</button>
+        <button type="button" id="hero-store" hidden aria-label="Save to the lights"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v10M7.5 9.5L12 14l4.5-4.5"/><path d="M4 15v3.5A1.5 1.5 0 0 0 5.5 20h13a1.5 1.5 0 0 0 1.5-1.5V15"/></svg></button>
         <button type="button" id="hero-fav" aria-pressed="false" aria-label="Favorite"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.6l2.6 5.3 5.8.8-4.2 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8-4.2-4.1 5.8-.8z"/></svg></button>
       </div>
     </div>
@@ -1042,6 +1047,16 @@
     $('hero-label').textContent = running ? 'Playlist · ' + running.name : s.playlist.on ? 'Playlist · now playing' : 'Now playing';
     $('hero-name').textContent = playing.name;
     $('hero-edit').hidden = !playing.editable;
+    // Saving to the lights, and deleting from them: an LED Studio effect can be saved there (and deleted again);
+    // an effect that is only kept on the lights (put there by the Twinkly app, say) can be deleted.
+    const store = $('hero-store'), onLights = (id) => !!id && (s.stored || []).some((x) => x.id === id);
+    const kept = playing.library ? onLights(s.stored_copy) : onLights(playing.id);
+    store.hidden = playing.library ? !s.storable || (kept && !s.removable) : !(kept && s.removable);
+    if (!storing) {
+      store.setAttribute('aria-pressed', String(kept));
+      store.setAttribute('aria-label', kept ? 'Delete ' + playing.name + ' from the lights' : 'Save ' + playing.name + ' on the lights, to play without this server');
+      store.title = kept ? 'On the lights · tap to delete it there' : 'Save on the lights';
+    }
     const isFav = s.favorites.includes(playing.id);
     $('hero-fav').setAttribute('aria-pressed', String(isFav));
     $('hero-fav').setAttribute('aria-label', (isFav ? 'Remove ' : 'Add ') + playing.name + (isFav ? ' from favorites' : ' to favorites'));
@@ -1049,6 +1064,31 @@
   $('hero-edit').addEventListener('click', () => {
     const e = state && state.effects.find((x) => x.id === state.current);
     if (e) { openEditor(e); }
+  });
+  // Uploading takes a while over WiFi (seconds for a long effect), so it gets its own, longer wait.
+  let storing = false;
+  $('hero-store').addEventListener('click', async () => {
+    const store = $('hero-store'), scene = state?.scene, id = state?.current;
+    if (storing || !scene || !id) { return; }
+    const e = state.effects.find((x) => x.id === id), name = '"' + (e ? e.name : 'this effect') + '"';
+    const remove = store.getAttribute('aria-pressed') === 'true';
+    const question = remove
+      ? 'Delete ' + name + ' from the lights?\n\nThe lights switch off for a moment while it is deleted.' + (e && e.library ? ' The effect stays in LED Studio.' : ' It is then gone from the Twinkly app too.')
+      : 'Save ' + name + ' on the lights?\n\nIt then plays from the Twinkly itself, also in the Twinkly app.';
+    if (!confirm(question)) { return; }
+    storing = true; store.classList.add('busy'); store.title = remove ? 'Deleting…' : 'Saving…';
+    note.className = ''; note.textContent = remove ? 'Deleting from the lights…' : 'Saving on the lights…';
+    const giveUp = new AbortController(), timer = setTimeout(() => giveUp.abort(), 180000);
+    try {
+      const res = await fetch(remove ? 'api/unstore' : 'api/store', { method: 'POST', headers: { 'X-Scene': scene, 'Content-Type': 'application/json' }, body: JSON.stringify({ id }), signal: giveUp.signal });
+      if (res.status === 401) { location.reload(); return; }
+      if (!res.ok) { throw new Error('failed'); }
+      const s = await res.json();
+      storing = false;
+      if (s.scene === scene) { show(s, plEpoch); }
+      if (!s.problems.length) { note.className = ''; note.textContent = remove ? 'Deleted from the lights.' : 'Saved on the lights. It is in the list as a Twinkly effect.'; }
+    } catch (err) { note.className = 'bad'; note.textContent = (remove ? 'Deleting from' : 'Saving on') + ' the lights did not finish. Try again.'; }
+    finally { storing = false; clearTimeout(timer); store.classList.remove('busy'); }
   });
   $('hero-fav').addEventListener('click', () => {
     if (!state || !state.current) { return; }
