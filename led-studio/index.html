@@ -155,6 +155,7 @@
   #scene-menu .device { padding: 9px 0; border-top: 1px solid var(--line); }
   #scene-menu .frame-rate { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 6px 12px; margin-top: 8px; }
   #scene-menu .frame-rate select { min-width: 100px; }
+  #scene-menu .white-led { display: flex; justify-content: center; align-items: center; gap: 8px; margin-top: 8px; }
   #scene-menu .rate-warning:not(:empty) { display: block; margin-top: 6px; font-size: 12.5px; line-height: 1.4; color: var(--warn); }
   #scene-menu .rate-result:not(:empty) { margin-top: 6px; font-size: 13px; color: var(--mint); }
   #scene-menu .rate-result.bad { color: var(--bad); }
@@ -171,6 +172,13 @@
   #power.busy { opacity: .6; }
   #more.active { color: var(--mint); }
 
+  #paused-bar { display: flex; align-items: center; gap: 12px; background: var(--panel); border: 1px solid var(--line); border-radius: 18px; padding: 12px 12px 12px 16px; margin-bottom: 14px; }
+  #paused-bar[hidden] { display: none; }
+  #paused-bar p { flex: 1; margin: 0; font-size: 14px; line-height: 1.4; color: var(--muted); }
+  #paused-bar strong { color: var(--text); font-weight: 600; }
+  #pause-resume { flex: none; height: 40px; padding: 0 16px; border-radius: 12px; background: var(--accent); color: var(--accent-ink); font-size: 14px; font-weight: 600; }
+  #pause-switch { flex: none; width: 22px; height: 22px; accent-color: var(--accent); }
+  body.paused #hero, body.paused .bars { opacity: .4; pointer-events: none; }
   #hero { display: flex; align-items: stretch; gap: 4px; background: var(--panel); border: 1px solid var(--line); border-radius: 22px; padding: 6px; margin-bottom: 14px; }
   #hero-pic { position: relative; flex: none; width: 112px; height: 140px; border-radius: 16px; overflow: hidden; background: var(--pit); }
   #hero-pic canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
@@ -183,6 +191,10 @@
   #hero-fav { flex: none; width: 44px; height: 44px; border-radius: 12px; background: var(--panel-2); display: grid; place-items: center; }
   #hero-fav svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linejoin: round; }
   #hero-fav[aria-pressed="true"] svg { fill: currentColor; }
+  #hero-store { flex: none; width: 44px; height: 44px; border-radius: 12px; background: var(--panel-2); display: grid; place-items: center; }
+  #hero-store svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+  #hero-store[aria-pressed="true"] { color: var(--mint); }
+  #hero-store.busy { opacity: .5; }
 
   .bars { display: flex; flex-direction: column; gap: 8px; margin-bottom: 18px; }
   .bar { position: relative; }
@@ -221,10 +233,26 @@
   input[type="range"]::-moz-range-progress { height: 6px; border-radius: 3px; background: var(--accent); }
   input[type="range"]::-moz-range-thumb { width: 20px; height: 20px; border-radius: 50%; background: var(--accent); border: 0; }
 
-  .tabs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; padding: 4px; margin-bottom: 14px; background: var(--panel); border-radius: 14px; }
+  .tabs { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; padding: 4px; margin-bottom: 14px; background: var(--panel); border-radius: 14px; }
   .tabs button { height: 44px; border-radius: 10px; color: var(--muted); font-size: 14px; font-weight: 500; transition: background .15s, color .15s; }
   .tabs button[aria-selected="true"] { background: var(--fillc); color: var(--text); font-weight: 600; }
   .tabs .count { font-weight: 500; margin-left: 5px; }
+
+  /* the Color tab: every light in one color */
+  body.color-tab .preset-filters, body.color-tab #preset-search, body.color-tab #list { display: none; }
+  #color-panel { padding: 16px; }
+  #color-swatches { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 12px; }
+  #color-swatches button { aspect-ratio: 1; border-radius: 50%; background: var(--swatch); box-shadow: inset 0 0 0 1px rgba(127, 127, 127, .35); transition: transform .12s, box-shadow .2s; }
+  #color-swatches button:active { transform: scale(.94); }
+  #color-swatches button[aria-pressed="true"] { box-shadow: 0 0 0 2px var(--panel), 0 0 0 4px var(--mint); }
+  #color-swatches button.busy { opacity: .55; }
+  #color-custom { display: flex; align-items: center; gap: 12px; margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line); }
+  #color-custom label { flex: 1; font-size: 15px; }
+  #color-pick { flex: none; width: 64px; height: 40px; padding: 0; border: 1px solid var(--line); border-radius: 12px; background: none; cursor: pointer; }
+  #color-pick::-webkit-color-swatch-wrapper { padding: 3px; }
+  #color-pick::-webkit-color-swatch { border: 0; border-radius: 9px; }
+  #color-pick::-moz-color-swatch { border: 0; border-radius: 9px; }
+  #color-panel .hint { margin: 12px 0 0; color: var(--muted); font-size: 12.5px; }
 
   /* categories made in LED Studio: a row of them to narrow the list down */
   .preset-filters { display: flex; align-items: center; gap: 6px; margin: -4px -16px 14px 0; }
@@ -427,6 +455,11 @@
     </div>
   </header>
 
+  <section id="paused-bar" role="status" hidden>
+    <p><strong>LED Studio is paused.</strong> The lights are left to their own apps, such as the Twinkly app.</p>
+    <button type="button" id="pause-resume">Resume</button>
+  </section>
+
   <section id="hero" aria-label="Now playing" hidden>
     <div id="hero-pic"></div>
     <div class="hero-body">
@@ -434,6 +467,7 @@
       <h2 id="hero-name"></h2>
       <div class="hero-actions">
         <button type="button" id="hero-edit"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" aria-hidden="true"><path d="M5 7h7M16 7h3M5 12h3M12 12h7M5 17h9M18 17h1"/><circle cx="14" cy="7" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="16" cy="17" r="2"/></svg>Adjust</button>
+        <button type="button" id="hero-store" hidden aria-label="Save to the lights"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v10M7.5 9.5L12 14l4.5-4.5"/><path d="M4 15v3.5A1.5 1.5 0 0 0 5.5 20h13a1.5 1.5 0 0 0 1.5-1.5V15"/></svg></button>
         <button type="button" id="hero-fav" aria-pressed="false" aria-label="Favorite"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.6l2.6 5.3 5.8.8-4.2 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8-4.2-4.1 5.8-.8z"/></svg></button>
       </div>
     </div>
@@ -463,6 +497,7 @@
     <button type="button" role="tab" id="tab-all" aria-selected="true">All</button>
     <button type="button" role="tab" id="tab-fav" aria-selected="false">Favorites<span class="count" id="fav-count"></span></button>
     <button type="button" role="tab" id="tab-list" aria-selected="false">Playlist</button>
+    <button type="button" role="tab" id="tab-color" aria-selected="false">Color</button>
   </div>
 
   <div class="preset-filters">
@@ -518,6 +553,15 @@
     </div>
   </section>
 
+  <section class="panel" id="color-panel" aria-label="One color" hidden>
+    <div id="color-swatches" role="group" aria-label="Colors"></div>
+    <div id="color-custom">
+      <label for="color-pick">Your own color</label>
+      <input type="color" id="color-pick" value="#ffb16e">
+    </div>
+    <p class="hint">Every light shows this one color. Brightness works as usual.</p>
+  </section>
+
   <div id="list"></div>
   <p id="note">Loading…</p>
 </main>
@@ -530,6 +574,13 @@
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
       </button>
     </header>
+
+    <section class="panel">
+      <div class="line">
+        <label for="pause-switch">Pause LED Studio<span class="sub">Leave the lights to the Twinkly app</span></label>
+        <input type="checkbox" role="switch" id="pause-switch">
+      </div>
+    </section>
 
     <section class="panel">
       <div class="line">
@@ -1007,29 +1058,104 @@
     }
   }
 
+  // ---- the Color tab: every light in one color ----
+  const COLOR_ID = 'COLOR';
+  const COLORS = [
+    ['#ffb16e', 'Warm white'], ['#fff1e0', 'White'], ['#dce8ff', 'Cool white'], ['#ff7a1a', 'Amber'], ['#ffc400', 'Yellow'],
+    ['#ff0000', 'Red'], ['#ff2f6d', 'Pink'], ['#b400ff', 'Purple'], ['#0028ff', 'Blue'], ['#00c8ff', 'Ice blue'],
+    ['#00e5a0', 'Mint'], ['#00ff00', 'Green'], ['#7dff00', 'Lime'], ['#ff00c8', 'Magenta'], ['#ff3c00', 'Flame']
+  ];
+  const colorName = (hex) => (COLORS.find(([c]) => c === hex) || [hex, 'Your own color'])[1];
+  const colorPlaying = (s) => ({ id: COLOR_ID, name: colorName(s.color), color: s.color, preview: null, editable: false, library: false });
+  for (const [hex, name] of COLORS) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.dataset.color = hex;
+    b.style.setProperty('--swatch', hex);
+    b.setAttribute('aria-label', name);
+    b.title = name;
+    b.setAttribute('aria-pressed', 'false');
+    b.addEventListener('click', () => act('color', { color: hex }, b));
+    $('color-swatches').append(b);
+  }
+  // The phone's own color picker: the lights follow while it is being dragged, a few times a second at most.
+  let colorHeld = 0, colorTimer = 0, colorSent = 0;
+  function sendPicked() {
+    clearTimeout(colorTimer); colorTimer = 0; colorSent = Date.now();
+    post('color', { color: $('color-pick').value });
+  }
+  $('color-pick').addEventListener('input', () => {
+    colorHeld = Date.now();
+    if (!colorTimer) { colorTimer = setTimeout(sendPicked, Math.max(0, 400 - (Date.now() - colorSent))); }
+  });
+  $('color-pick').addEventListener('change', () => { colorHeld = Date.now(); sendPicked(); });
+  function drawColors(s) {
+    $('color-panel').hidden = tab !== 'color';
+    const showing = s.on && s.current === COLOR_ID ? s.color : null;
+    for (const b of $('color-swatches').children) { b.setAttribute('aria-pressed', String(b.dataset.color === showing)); }
+    if (Date.now() - colorHeld > 2500 && s.color && $('color-pick').value !== s.color) { $('color-pick').value = s.color; }
+  }
+
   // ---- the card up top: what is on the tree right now ----
   let heroKey = null;
   function drawHero(s, playing) {
     const showing = s.on && !!playing;
     $('hero').hidden = !showing;
     if (!showing) { heroKey = null; $('hero-pic').textContent = ''; return; }
-    const key = playing.id + ':' + playing.preview;
+    const key = playing.id + ':' + playing.preview + ':' + (playing.color || '');
     if (key !== heroKey) {
       heroKey = key;
       $('hero-pic').textContent = '';
+      $('hero-pic').style.background = playing.color || '';
       if (playing.preview) { loadPreview(playing, $('hero-pic'), () => heroKey === key); }
     }
     const running = s.playlist.on ? plAll(s).find((p) => p.id === s.playlist.list) : null;
     $('hero-label').textContent = running ? 'Playlist · ' + running.name : s.playlist.on ? 'Playlist · now playing' : 'Now playing';
     $('hero-name').textContent = playing.name;
     $('hero-edit').hidden = !playing.editable;
+    // Saving to the lights, and deleting from them: an LED Studio effect can be saved there (and deleted again);
+    // an effect that is only kept on the lights (put there by the Twinkly app, say) can be deleted.
+    const store = $('hero-store'), onLights = (id) => !!id && (s.stored || []).some((x) => x.id === id);
+    const kept = playing.library ? onLights(s.stored_copy) : onLights(playing.id);
+    store.hidden = playing.library ? !s.storable || (kept && !s.removable) : !(kept && s.removable);
+    if (!storing) {
+      store.setAttribute('aria-pressed', String(kept));
+      store.setAttribute('aria-label', kept ? 'Delete ' + playing.name + ' from the lights' : 'Save ' + playing.name + ' on the lights, to play without this server');
+      store.title = kept ? 'On the lights · tap to delete it there' : 'Save on the lights';
+    }
     const isFav = s.favorites.includes(playing.id);
+    $('hero-fav').hidden = !!playing.color;         // (one color is not a design, so it is no favorite either)
     $('hero-fav').setAttribute('aria-pressed', String(isFav));
     $('hero-fav').setAttribute('aria-label', (isFav ? 'Remove ' : 'Add ') + playing.name + (isFav ? ' from favorites' : ' to favorites'));
   }
   $('hero-edit').addEventListener('click', () => {
     const e = state && state.effects.find((x) => x.id === state.current);
     if (e) { openEditor(e); }
+  });
+  // Uploading takes a while over WiFi (seconds for a long effect), so it gets its own, longer wait.
+  let storing = false;
+  $('hero-store').addEventListener('click', async () => {
+    const store = $('hero-store'), scene = state?.scene, id = state?.current;
+    if (storing || !scene || !id) { return; }
+    const e = state.effects.find((x) => x.id === id), name = '"' + (e ? e.name : 'this effect') + '"';
+    const remove = store.getAttribute('aria-pressed') === 'true';
+    const question = remove
+      ? 'Delete ' + name + ' from the lights?\n\nThe lights switch off for a moment while it is deleted.' + (e && e.library ? ' The effect stays in LED Studio.' : ' It is then gone from the Twinkly app too.')
+      : 'Save ' + name + ' on the lights?\n\nIt then plays from the Twinkly itself, also in the Twinkly app.';
+    if (!confirm(question)) { return; }
+    storing = true; store.classList.add('busy'); store.title = remove ? 'Deleting…' : 'Saving…';
+    note.className = ''; note.textContent = remove ? 'Deleting from the lights…' : 'Saving on the lights…';
+    const giveUp = new AbortController(), timer = setTimeout(() => giveUp.abort(), 180000);
+    try {
+      const res = await fetch(remove ? 'api/unstore' : 'api/store', { method: 'POST', headers: { 'X-Scene': scene, 'Content-Type': 'application/json' }, body: JSON.stringify({ id }), signal: giveUp.signal });
+      if (res.status === 401) { location.reload(); return; }
+      if (!res.ok) { throw new Error('failed'); }
+      const s = await res.json();
+      storing = false;
+      if (s.scene === scene) { show(s, plEpoch); }
+      if (!s.problems.length) { note.className = ''; note.textContent = remove ? 'Deleted from the lights.' : 'Saved on the lights. It is in the list as a Twinkly effect.'; }
+    } catch (err) { note.className = 'bad'; note.textContent = (remove ? 'Deleting from' : 'Saving on') + ' the lights did not finish. Try again.'; }
+    finally { storing = false; clearTimeout(timer); store.classList.remove('busy'); }
   });
   $('hero-fav').addEventListener('click', () => {
     if (!state || !state.current) { return; }
@@ -1047,6 +1173,7 @@
   }
 
   function show(s, playlistEpoch = plEpoch) {
+    showPaused(s);
     // A change to a playlist made here a moment ago is not undone by an answer that was already on its way.
     if (state && s !== state && state.playlists && (plPending || playlistEpoch !== plEpoch)) { s.playlists = state.playlists; }
     showTitle(s);
@@ -1055,7 +1182,7 @@
     powerBtn.classList.toggle('on', s.on);
     powerBtn.classList.remove('busy');
     powerBtn.setAttribute('aria-pressed', String(s.on));
-    const playing = s.effects.find((e) => e.id === s.current);
+    const playing = s.current === COLOR_ID ? colorPlaying(s) : s.effects.find((e) => e.id === s.current);
     const now = $('now');
     now.textContent = '';
     // none of this scene's devices is answering: say so, instead of "Off" as if it could be switched on
@@ -1083,6 +1210,7 @@
     const picks = hand ? hand.ids.filter((id) => there.has(id)) : [];       // those that are on these lights
     const playingIt = !!hand && s.playlist.on && s.playlist.list === hand.id;
     $('playlist-panel').hidden = tab !== 'list';
+    drawColors(s);
     const pick = $('pl-pick'), plNow = plAll(s).map((p) => p.id + ':' + p.name).join('|');
     if (plNow !== plKey) { plKey = plNow; pick.textContent = ''; for (const p of plAll(s)) { pick.add(new Option(p.name, p.id)); } }
     pick.hidden = !hand;
@@ -1136,6 +1264,7 @@
     if (s.setup === false) { note.className = ''; note.textContent = 'The lights have not been set up yet. Open LED Studio on a computer and follow the setup there.'; }
     else if (tab === 'list' && plError) { note.className = 'bad'; note.textContent = plError; }
     else if (s.problems.length) { note.className = 'bad'; note.textContent = s.problems.join('\n'); }
+    else if (tab === 'color') { note.className = ''; note.textContent = ''; }
     else if (toRedo(s).length) { note.className = ''; note.textContent = 'Updating designs · ' + (redo.busy && redo.scene === s.scene ? redo.left : toRedo(s).length) + ' left'; }
     else if (s.stale) { note.className = ''; note.textContent = 'Open LED Studio on a computer to update ' + s.stale + (s.stale === 1 ? ' design.' : ' designs.'); }
     else if (!s.effects.length) { note.className = ''; note.textContent = 'No designs yet.'; }
@@ -1562,8 +1691,9 @@
       if (!status.ok) { throw new Error('Scene unavailable'); }
       const source = await status.json(), todo = toRedo(source), map = source.map;
       if (!todo.length) { finished = true; return; }
-      const playing = todo.findIndex((e) => e.id === source.current);
-      if (playing > 0) { todo.unshift(...todo.splice(playing, 1)); }
+      // What is playing first, then favorites and designs in a playlist or timer, then the rest.
+      const rank = (e) => e.id === source.current ? 0 : e.first ? 1 : 2;
+      todo.sort((a, b) => rank(a) - rank(b));
       redo.left = todo.length;
       const changed = () => mapping() || !state || redo.pending.has(scene) || (state.scene === scene && state.map !== map);
       const layout = await readLayout(scene);
@@ -1781,6 +1911,26 @@
       }
     }
   }
+  // Pausing: LED Studio lets go of the lights and asks them nothing, so the Twinkly app can use them undisturbed.
+  async function setPause(on) {
+    $('pause-switch').disabled = true; $('pause-resume').disabled = true;
+    note.className = ''; note.textContent = on ? 'Pausing…' : 'Resuming…';
+    try {
+      const res = await fetch('api/pause', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ on }) });
+      if (res.status === 401) { location.reload(); return; }
+      if (!res.ok) { throw new Error('failed'); }
+    } catch (err) { note.className = 'bad'; note.textContent = 'That did not go through. Try again.'; }
+    finally { $('pause-switch').disabled = false; $('pause-resume').disabled = false; refresh(); }
+  }
+  $('pause-switch').addEventListener('change', () => setPause($('pause-switch').checked));
+  $('pause-resume').addEventListener('click', () => setPause(false));
+  function showPaused(s) {
+    const on = !!s.paused;
+    $('paused-bar').hidden = !on;
+    document.body.classList.toggle('paused', on);
+    if (!$('pause-switch').disabled) { $('pause-switch').checked = on; }
+  }
+
   function openMore() {
     if (!state) { return; }
     schedKey = null; moreHeld = 0; schedInvalid = false;
@@ -1867,6 +2017,48 @@
       for (const d of data.devices) { rates.get(d.target)(d); }
     } catch (err) { /* try the open gear again on the next poll */ }
     finally { clearTimeout(timer); panel.rateRead = null; }
+  }
+
+  // The white LED of a four-color device: on, it shows the white of every color. Calibrated in LED Studio.
+  function whiteLed(row, panel, s, device, scene) {
+    const label = node('label', 'white-led', 'White LED for every color');
+    const tick = node('input');
+    tick.type = 'checkbox';
+    tick.checked = device.white.on;
+    const result = node('div', 'rate-result');
+    result.setAttribute('role', 'status');
+    label.prepend(tick);
+    row.append(label, result);
+    tick.addEventListener('change', async () => {
+      const on = tick.checked, target = device.target;
+      tick.disabled = true;
+      result.classList.remove('bad');
+      result.textContent = 'Saving…';
+      const giveUp = new AbortController(), timer = setTimeout(() => giveUp.abort(), 20000);
+      try {
+        const res = await fetch('api/white', { method: 'POST', signal: giveUp.signal,
+          headers: { 'X-Scene': scene, 'Content-Type': 'application/json' }, body: JSON.stringify({ target, on }) });
+        if (res.status === 401) { location.reload(); return; }
+        if (!res.ok) { throw new Error(); }
+        const saved = (await res.json()).devices.find(d => d.target === target);
+        if (!saved || !saved.white || saved.white.on !== on) { throw new Error(); }
+        device.white = saved.white;
+        const current = state?.scene === scene && state.devices.find((d) => d.target === target);
+        if (current) { ++latest; current.white = saved.white; }  // discard a poll from before this save
+        if (panel.contains(tick)) { panel.detailsKey = detailsKey(s); }
+        result.textContent = s.effects.some((e) => e.room) ? 'Saved. Open LED Studio to update whole-scene effects.' : 'Saved';
+        redo.pending.add(scene);
+        redo.restUntil = 0;
+      } catch (err) {
+        tick.checked = device.white.on;
+        result.classList.add('bad');
+        result.textContent = 'Could not save. Reopen settings and try again.';
+      } finally {
+        clearTimeout(timer);
+        tick.disabled = false;
+        refresh();
+      }
+    });
   }
 
   function frameRate(row, panel, s, device, scene) {
@@ -1957,6 +2149,7 @@
       if (s.finding && d.color) { about.unshift('ends lit ' + d.color.name); }
       row.append(top, node('div', 'hint', about.filter(Boolean).join(' · ')));
       if (d.target && d.fps) { frameRate(row, panel, s, d, id); }
+      if (d.target && d.white) { whiteLed(row, panel, s, d, id); }
       panel.append(row);
     }
     if (devices.length) {
@@ -2077,11 +2270,14 @@
     $('tab-all').setAttribute('aria-selected', String(next === 'all'));
     $('tab-fav').setAttribute('aria-selected', String(next === 'fav'));
     $('tab-list').setAttribute('aria-selected', String(next === 'list'));
+    $('tab-color').setAttribute('aria-selected', String(next === 'color'));
+    document.body.classList.toggle('color-tab', next === 'color');
     if (state) { show(state); }
   }
   $('tab-all').addEventListener('click', () => setTab('all'));
   $('tab-fav').addEventListener('click', () => setTab('fav'));
   $('tab-list').addEventListener('click', () => setTab('list'));
+  $('tab-color').addEventListener('click', () => setTab('color'));
   $('every').addEventListener('change', () => {
     everyHeld = Date.now();
     const hand = state && plHand(state);

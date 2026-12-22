@@ -82,7 +82,7 @@ EFFECTS_LOCK = threading.RLock()   # all scenes use the same script folder and d
 SCENES = []                 # [{"id", "name", "engine"}]: "engine" is that scene's own copy of engine.py
 SCENE_ID = re.compile(r"^[a-z0-9]{1,16}$")
 SYNC = {}                   # scene id -> its sync group (1, 2, 3...). Scenes with the same number play in step.
-SYNCED_ACTIONS = ("/api/play", "/api/power", "/api/brightness", "/api/speed", "/api/playlist", "/api/transition", "/api/sleep")
+SYNCED_ACTIONS = ("/api/play", "/api/color", "/api/power", "/api/brightness", "/api/speed", "/api/playlist", "/api/transition", "/api/sleep")
 SYNC_ORDER = threading.Lock()      # order requests before their background work, never across I/O
 
 
@@ -193,6 +193,7 @@ def load_engine(scene, start=True):
                     "schedule_mark": lambda entries: schedule_mark(scene, entries),
                     "log": log,
                     "hue_keys": hue_keys,
+                    "paused": lambda: PAUSED["on"],
                     "scene_mark": scene_mark,
                     "room_fps": room_fps,
                     "in_room": lambda: in_room(scene["id"]),
@@ -321,6 +322,55 @@ def save_setup(current, body):
 
 def scene_named(sid):
     return next((s for s in SCENES if s["id"] == sid), None)
+
+
+CALIBRATION_KEYS = ("kelvin", "gain", "amount")       # what is copied of a white LED: whether it is used stays each device's own
+
+
+def copy_calibration(scene, body):
+    """Saves the calibration of one Twinkly device (as asked in body, like api/white) and copies it to others, in this
+    scene and in other scenes (body["copyTo"]: [{"scene", "target"}]). Its color balance goes to every device chosen;
+    its white LED's color, brightness and share only to those with a white LED of their own. Each device is saved by
+    its own scene, so each scene draws its designs again for it. Every device is checked before anything is saved;
+    one that could not be saved after that is listed in "failed"."""
+    engine = scene["engine"]
+    asked = body.pop("copyTo")
+    if (not isinstance(asked, list) or not 1 <= len(asked) <= 256
+            or not all(isinstance(t, dict) and isinstance(t.get("scene"), str) and isinstance(t.get("target"), str) for t in asked)):
+        raise engine.StudioError("Choose the devices to copy the calibration to.")
+    with SETUP_LOCK:                                   # (no scene or device comes or goes meanwhile)
+        chosen, seen = [], {(scene["id"], body.get("target"))}
+        for t in asked:
+            if (t["scene"], t["target"]) in seen:
+                raise engine.StudioError("Choose each device once, apart from the one being calibrated.")
+            seen.add((t["scene"], t["target"]))
+            other = scene_named(t["scene"])
+            if not other:
+                raise engine.MapChanged("A scene is no longer there. Choose the devices again.")
+            try:
+                c = other["engine"].white_device(t["target"])
+            except other["engine"].MapChanged:
+                raise engine.MapChanged("A device is no longer there. Choose the devices again.")
+            chosen.append((other, t["target"], c.name))
+        saved = engine.white_settings(body)
+        row = next((d for d in saved["devices"] if d["target"] == body.get("target")), None)
+        if row is None:
+            raise engine.MapChanged("Choose the device again.")
+        copied, failed = [], []
+        for other, target, name in chosen:
+            e = other["engine"]
+            # The whole balance, its balance when dim included (None takes a different one away from the target).
+            change = dict(row["balance"], target=target, dim=row["balance"].get("dim"))
+            try:
+                if row["white"] and e.white_of(e.white_device(target)):
+                    change.update({k: row["white"][k] for k in CALIBRATION_KEYS})
+                e.white_settings(change)
+                copied.append({"scene": other["id"], "target": target, "name": name, "white": "kelvin" in change})
+            except (e.StudioError, e.MapChanged, OSError) as err:
+                failed.append({"scene": other["id"], "target": target, "name": name,
+                               "error": str(err) if not isinstance(err, OSError) else "Could not save the calibration."})
+        # Read again: a device copied to in this same scene changes what it shows.
+        return dict(engine.white_settings(), copied=copied, failed=failed)
 
 
 def scene_list(current):
@@ -644,7 +694,7 @@ def save_group_speed(scene, other):
 def reserve_action(scene, path, source=None, observe=False, stop=False):
     """Called under SYNC_ORDER. Recheck under the scene's ACTION after potentially slow lookups.
     Playback commands supersede one another. A brightness change must not cancel a pending play."""
-    key = "playback" if path in ("/api/play", "/api/power", "/api/playlist") else path
+    key = "playback" if path in ("/api/play", "/api/color", "/api/power", "/api/playlist") else path
     commands = scene.setdefault("commands", {})
     if not observe:
         commands[key] = object()
@@ -822,6 +872,8 @@ def set_sync(scene_id, group):
                 steps.append(("/api/playlist", {"ids": list(lead.STREAMER.playlist), "seconds": int(lead.STREAMER.seconds), "on": True}, playback))
         elif playing and lead.DESIGN_ID.match(playing):
             steps.append(("/api/play", {"id": playing, "library": True}, playback))
+        elif playing == lead.COLOR_ID:
+            steps.append(("/api/color", {"color": lead.chosen_color()}, playback))
 
         def fall_in():
             for path, body, current in steps:
@@ -880,7 +932,7 @@ def change_scenes(body):
 # It never holds a PIN: a request is noted by its address, never by what was sent with it.
 
 VERSION = "1.392"                # of LED Studio as a whole. windows/setup/Setup.cs carries the same number.
-BETA = "BETA8"            # empty for a finished version
+BETA = "BETA9"            # empty for a finished version
 VERSION_SHOWN = VERSION + (" " + BETA if BETA else "")
 LOG_DIR = os.path.join(os.path.abspath(MAIN_DATA), "logs")
 LOG_FILE = os.path.join(LOG_DIR, "led-studio.log")
@@ -1827,6 +1879,27 @@ def set_pin(body):
 
 DEFAULT_PORT = 8080
 PORTS = {"remote": DEFAULT_PORT, "studio": DEFAULT_PORT}
+PAUSED = {"on": False}      # LED Studio leaves every light alone, for its own app (kept in server-settings.json)
+PAUSE_LOCK = threading.Lock()
+
+
+def set_pause(on, who):
+    """Pauses LED Studio, or resumes it, for every scene. Pausing stops the feeds first and then lets go of the
+    lights; resuming lets each scene carry on with what it played (see set_paused in engine.py)."""
+    with PAUSE_LOCK:
+        if PAUSED["on"] == on:
+            return
+        keep_settings(paused=on)
+        log("LED Studio %s by %s" % ("paused" if on else "resumed", who))
+        if not on:
+            PAUSED["on"] = False
+        engines = [s["engine"] for s in list(SCENES) if "engine" in s]
+        threads = [threading.Thread(target=e.set_paused, args=(on,), daemon=True) for e in engines]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(20)
+        PAUSED["on"] = on
 LISTENERS = {}              # port -> the server listening on it
 PENDING = {}                # a change waiting to be confirmed: {"remote", "studio", "opened": [ports], "timer"}
 FIXED_PORT = option("port", None)       # given when the server was started: the Advanced page cannot change it
@@ -2228,6 +2301,31 @@ class Front(BaseHTTPRequestHandler):
             else:
                 self._send(403, {"error": "Forbidden"})
             return
+        if path in ("/api/white", "/studio/api/white", "/api/white-test", "/studio/api/white-test"):
+            # The white LED of four-color devices: on or off and its calibration, and the test shown while choosing it
+            scene = scene_named(self.headers.get("X-Scene"))
+            test = path.endswith("white-test")
+            if not scene:
+                self._send(409, {"error": "Choose a scene that is still available."})
+            elif (self.command == "GET" and not test) or (self.command == "POST" and self._own_page()):
+                engine = scene["engine"]
+                try:
+                    change = (self._json(32768) or {}) if self.command == "POST" else None
+                    if test:
+                        self._send(200, engine.white_test(change))
+                    elif change is not None and "copyTo" in change:     # this device's calibration, also on others
+                        self._send(200, copy_calibration(scene, change))
+                    else:
+                        self._send(200, engine.white_settings(change))
+                except engine.MapChanged as err:
+                    self._send(409, {"error": str(err)})
+                except (engine.StudioError, engine.ControllerError) as err:
+                    self._send(400, {"error": str(err)})
+                except OSError:
+                    self._send(500, {"error": "Could not save the white LED setting."})
+            else:
+                self._send(403, {"error": "Forbidden"})
+            return
         if path in ("/api/exclusions", "/studio/api/exclusions"):
             scene = scene_named(self.headers.get("X-Scene"))
             if self.command == "GET" and studio and "X-Scene" not in self.headers:
@@ -2266,6 +2364,15 @@ class Front(BaseHTTPRequestHandler):
             if body is not None:
                 note_page(self, body, studio)
             self._send(200 if body is not None else 400, {"ok": body is not None})
+            return
+        if path in ("/api/pause", "/studio/api/pause"):
+            if self.command == "POST":
+                body = self._json(400) if self._own_page() else None
+                if body is None or not isinstance(body.get("on"), bool):
+                    self._send(400, b"Bad request.", "text/plain; charset=utf-8")
+                    return
+                set_pause(body["on"], self.client_address[0])
+            self._send(200, {"paused": PAUSED["on"]})
             return
         if path == "/studio/api/logging":
             if self.command == "POST":
@@ -2470,7 +2577,7 @@ class Front(BaseHTTPRequestHandler):
         else:
             # An explicit selection can disappear while an editor or camera is open.
             # Never redirect that work to the scene another tab happens to be controlling.
-            if (self.command == "POST" and path in SYNCED_ACTIONS + ("/api/hide", "/api/favorite", "/api/ends")
+            if (self.command == "POST" and path in SYNCED_ACTIONS + ("/api/hide", "/api/favorite", "/api/ends", "/api/store", "/api/unstore")
                     and not self.headers.get("X-Scene")):
                 self._send(409, {"error": "Reload the page and choose the lights again."})
                 return
@@ -2573,6 +2680,7 @@ if __name__ == "__main__":
     try:
         settings()                  # even when a command-line port overrides the saved ports
         remote, studio = saved_ports()
+        PAUSED["on"] = settings().get("paused") is True
     except RecoveryError as err:
         sys.exit(str(err))
     opened, problem = listen([remote, studio])              # before anything else: if another copy is running, stop here
@@ -2599,6 +2707,8 @@ if __name__ == "__main__":
     for s in SCENES:
         lights = sum(c.leds for c in s["engine"].CONTROLLERS)
         print('Scene "%s": %s' % (s["name"], "%d lights on %d controllers" % (lights, len(s["engine"].CONTROLLERS)) if lights else "not set up yet"), flush=True)
+    if PAUSED["on"]:
+        print("LED Studio is paused: it leaves the lights to their own apps until it is resumed (Remote or LED Studio)", flush=True)
     print("The Remote is on port %d; LED Studio on port %d at /studio/" % (remote, studio), flush=True)
     if SECURE["port"]:
         print("The Remote is also on the secure port %d (https), for mapping the lights with a phone's camera" % SECURE["port"], flush=True)

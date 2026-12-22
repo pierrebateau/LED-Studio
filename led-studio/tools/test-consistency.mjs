@@ -13,7 +13,7 @@ const list = Array.from({ length: 18 }, (_, i) => ({ setup: true, id: 's' + i })
 const layout = { revision: 'map' };
 const parts = list.map(({ id }) => ({ id, layout }));
 const designs = ['Snow', 'Pines', 'Stars'].map(id => ({ name: id, id, state: 'changed', generation: 'v1' }));
-let renders = 0, loads = 0, claims = 0, uploads = [], distinct = false;
+let renders = 0, loads = 0, claims = 0, uploads = [], distinct = false, order = [];
 const studio = {
   publishing: { by: 'desktop' }, scenes: { list }, setTimeout() {},
   fetchScenes: async () => {}, sceneLayout: async () => layout, sendShape: async () => {},
@@ -42,6 +42,7 @@ const studio = {
     }
     assert.ok(path.startsWith('my-effects/'));
     loads++;
+    order.push(path.split('/')[1].split('.')[0]);
     return { ok: true, text: () => path.split('/')[1].split('.')[0] };
   }
 };
@@ -54,6 +55,13 @@ renders = loads = claims = 0;
 uploads = [];
 await publish();
 assert.deepEqual([renders, loads, claims, new Set(uploads).size], [4, 4, 54, 51]);
+// What is playing first, then favorites and effects in playlists or timers, then the rest.
+distinct = false;
+order = [];
+designs[1].first = true;
+designs[2].playing = true;
+await publish();
+assert.deepEqual(order, ['Stars', 'Pines', 'Snow']);
 
 const cats = { categories: ['A', 'B'], effects: { Snow: ['A'] }, revision: 0 };
 const writes = [];

@@ -1,5 +1,35 @@
 # Changelog
 
+## LED Studio v1.392 BETA9
+
+### Phone
+
+- **One color for all lights**: the new **Color** tab on your phone puts every light of the scene in one color. Tap one of the colors, or choose your own with **Your own color**; the lights fade over to it. It uses each device's white LED and color balance as calibrated, brightness works as usual, and scenes in sync take the same color. After switching the lights off and on, or restarting LED Studio, the color comes back.
+
+### White LED
+
+- **RGBW Twinkly lights now use their white LED for every color**, not only for whites chosen in kelvin. Warm whites, pastels and soft tints look fuller and warmer. Saved effects are drawn again once for it.
+- **Calibrate the white LED** in **Devices → Calibrate…**: the lights show runs of white LED next to the same white made from red, green and blue. Move the color and brightness sliders until they match, and choose how much of each color's white the white LED takes.
+- Switch the white LED off for a device in Studio or in the device settings on your phone to go back to the previous behavior.
+- **Balance the colors of each Twinkly controller** (RGB and RGBW): purple that looks blue, or orange that looks yellow, is fixed by lowering blue or green. The lights show a test color next to the same color on screen while you move the red, green and blue sliders.
+- **A second color balance for when the lights are dim**: on many LEDs red fades faster than blue, so a purple that is right at full brightness turns blue when dimmed. Tick **A different balance when dim** and set it with the test at 25%; in between, each color changes gradually from one balance to the other. Both calibration tests can now be shown at **25%, 50% or 100%** brightness.
+- **Changing the calibration is fast now**: the server updates your effects by itself in the background, without Studio or your phone drawing them all again. To do this each effect keeps the colors Studio drew for it, packed small beside it (about a third of the effect's own size). Effects saved before this update are drawn again once by Studio, as before. When effects do need drawing again (a new map or frame rate), the one playing goes first, then your favorites and effects in playlists and timers.
+- **Copy a calibration to other devices**: in the calibration, choose **Copy to other devices…** and tick the Twinkly controllers of this scene or other scenes that should get it. They get the color balance, and those with a white LED also its color, brightness and share. Whether each one uses its white LED stays as it was.
+- **Previews show your white LED** when its **White LED** tick is off: an effect's white then goes to the white LED alone, so the Studio, the Effect Wizard and the phone's pictures show it in the color and brightness it was calibrated to. With the tick on, the lights make every white as the warm white of 3000 K, as before. A scene's previews use its first RGBW controller.
+- The README explains the white LED, color calibration and the Hue scenes and effects.
+
+### Effect Wizard
+
+- Every color now shows its **hex code** and the **R, G, B and W values sent to the lights**, calibrated for your white LED. Type either to choose a color.
+- A new row of **Hue colors**: the whites of the Hue light recipes (Nightlight to Energize, in kelvin) and popular Hue colors.
+- **Hue palette** for the selected layer: choose one of the 146 Hue scenes, by group, and the layer takes that scene's colors. Tick **Also set the background** to give the effect a dim background in the scene's first color too.
+
+### New effects
+
+- **146 Hue scenes** in the new **Hue scenes** category, made from the colors of the Philips Hue scene gallery (from the palettes collected by [hass-scene_presets](https://github.com/Hypfer/hass-scene_presets)). Each group moves its own way: slow flowing color for Cozy and Peaceful, misty night skies with stars for Serenity, lively color for Party vibes, twinkling bulbs for Winter holidays, and the Hue whites as steady white light.
+- **10 Hue light effects** in the new **Hue effects** category: Candle, Fireplace, Sparkle, Glisten, Opal, Prism, Underwater, Cosmos, Sunbeam and Enchant. Candle, Sparkle, Glisten and Sunbeam use the warm whites of the white LED.
+- The Hue scenes and effects are made by `led-studio/tools/hue_effects.py` from the palettes in `studio/hue-palettes.json`; `--check` says whether they are still as it makes them. A Hue effect you change and save in the Effect Wizard is never overwritten.
+
 ## LED Studio v1.392 BETA8
 
 ### Performance and playback

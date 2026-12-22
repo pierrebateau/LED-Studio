@@ -1,0 +1,6 @@
+// Golden pond
+// Made with the Effect Wizard in LED Studio. Open it there to change it.
+// After the Hue scene "Golden pond" (Cozy): #ffc900 #ffa400 #ff9b1d #ffd348 #ffca41
+var composition = {"name":"Golden pond","shape":"cone","seconds":40,"base":"#141000","layers":[{"type":"prism","start":0,"end":1,"fade":0.04,"opacity":1.0,"blend":"normal","colors":{"a":"#ffc900","b":"#ffa400","c":"#ff9b1d"},"p":{"palette":1,"spread":1,"flow":4,"speed":1,"pastel":0}},{"type":"glows","start":0,"end":1,"fade":0.04,"opacity":0.7,"blend":"normal","colors":{"a":"#ffd348","b":"#ffca41"},"p":{"count":6,"size":7,"speed":2}}]};
+var settings = Compose.settings(composition);
+var createAnimation = function (settings) { return Compose.animation(composition, settings); };

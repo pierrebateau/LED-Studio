@@ -48,13 +48,14 @@ import tempfile
 import threading
 import time
 import traceback
+import uuid
 import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
 import zlib
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -186,6 +187,15 @@ class ControllerError(Exception):
     pass
 
 
+PAUSED_TEXT = "LED Studio is paused, so the lights are left to their own apps. Resume LED Studio first."
+
+
+def paused():
+    """True while LED Studio is paused (server.py, for every scene): it leaves the lights alone completely, so that
+    their own apps can use them. Signing in to a Twinkly would end the Twinkly app's session, so nothing is asked."""
+    return bool(SCENE.get("paused", lambda: False)())          # noqa: F821
+
+
 class SignInError(ControllerError):
     """Sign-in failed before the controller could be asked for anything else."""
 
@@ -274,11 +284,11 @@ class Controller:
         self.down = False           # it did not answer last time; health() keeps trying it in the background
         self.wait = TIMEOUT
 
-    def _http(self, method, path, body=None, *, token=None):
+    def _http(self, method, path, body=None, *, token=None, content_type="application/json"):
         data = body if body is None or isinstance(body, bytes) else json.dumps(body).encode()
         req = urllib.request.Request("http://%s/xled/v1/%s" % (self.ip, path), data=data, method=method)
         if data is not None:
-            req.add_header("Content-Type", "application/json")
+            req.add_header("Content-Type", content_type)
         # Public requests (including the wizard's gestalt) never need an old session.
         if token:
             req.add_header("X-Auth-Token", token)
@@ -363,32 +373,34 @@ class Controller:
         note("%s (%s) signed in with POST login and POST verify (%s)" %
              (self.name, self.ip, "empty body" if empty_verify else "JSON"), detail=True)
 
-    def call(self, method, path, body=None, fresh=False, probe=False, test_pro=False):
+    def call(self, method, path, body=None, fresh=False, probe=False, test_pro=False, wait=None, content_type="application/json"):
         """One request, logging in first if needed and once more if the session has expired.
 
         A device that did not answer last time (unplugged, out of range) is not asked again from here: the call
         fails at once, so the devices that are there carry on and nobody waits. health() tries it again in the
         background (probe=True) and clears the flag as soon as it answers."""
+        if paused():
+            raise ControllerError(PAUSED_TEXT)
         if self.down and not probe:
             raise ControllerError("%s is not answering" % self.name)
         with self.lock:
             if self.down and not probe:                 # someone else found out while this call was waiting its turn
                 raise ControllerError("%s is not answering" % self.name)
-            self.wait = RETRY_TIMEOUT if probe else TIMEOUT
+            self.wait = wait or (RETRY_TIMEOUT if probe else TIMEOUT)
             began = time.monotonic()
             try:
                 if fresh or not self.token:
                     self._login(test_pro)
-                elif probe or method == "POST":
+                elif probe or method in ("POST", "DELETE"):
                     self._check_identity()
                 try:
-                    reply = self._http(method, path, body, token=self.token)
+                    reply = self._http(method, path, body, token=self.token, content_type=content_type)
                 except urllib.error.HTTPError as e:
                     if e.code != 401:
                         raise
                     note("%s (%s) answered %s %s with HTTP 401. Signing in again." % (self.name, self.ip, method, path), detail=True)
                     self._login(test_pro)
-                    reply = self._http(method, path, body, token=self.token)
+                    reply = self._http(method, path, body, token=self.token, content_type=content_type)
                 if self.down:
                     note("%s (%s) is answering again" % (self.name, self.ip))
                 self.down = False
@@ -535,6 +547,110 @@ class Controller:
     def play_stored(self, uid, local_id=None):
         self.call("POST", "movies/current", {"id": self.stored_id(uid) if local_id is None else local_id})
         self.call("POST", "led/mode", {"mode": "movie"})
+
+    MOVIE_NAME = 15                                 # the controller keeps this many characters of a movie's name
+
+    rssi = None             # the WiFi signal it last reported, in dBm (None: not asked, or it does not say)
+    rssi_at = None          # time.monotonic() of that report
+    rssi_logged = (None, None)   # (the value, when) last written to the log
+    rssi_unknown = False    # it answered without a signal, or refused the question: not asked again
+
+    def read_signal(self):
+        """Asks how well it hears the WiFi (network/status, station.rssi: newer firmware says, older does not).
+        Returns the value in dBm, or None. Notes it in the log when it has moved by 5 dB or more, and every ten
+        minutes otherwise, so a stutter can be set beside the signal at the time."""
+        station = (self.call("GET", "network/status").get("station") or {})
+        value = station.get("rssi")
+        if type(value) is not int or not -120 < value < 0:
+            self.rssi_unknown = True
+            note("%s (%s) does not report its WiFi signal" % (self.name, self.ip), detail=True)
+            return None
+        now = time.monotonic()
+        self.rssi, self.rssi_at = value, now
+        last, when = self.rssi_logged
+        if last is None or abs(value - last) >= 5 or now - when >= 600:
+            self.rssi_logged = (value, now)
+            note("%s (%s): WiFi signal %d dBm (%s)%s" % (self.name, self.ip, value, signal_word(value),
+                                                          "" if last is None else ", was %d dBm" % last))
+        return value
+
+    def signal_now(self):
+        """The last signal reported, if it is recent enough to go by (a few minutes), else None."""
+        if self.rssi is None or self.rssi_at is None or time.monotonic() - self.rssi_at > SIGNAL_EVERY * 4:
+            return None
+        return self.rssi
+
+    def movie_room(self):
+        """What is stored on it: (the movies, frames still free, how many movies it can hold at most)."""
+        if self.gen1:
+            raise ControllerError("%s (Gen 1) cannot store effects." % self.name)
+        listed = self.call("GET", "movies")
+        movies = listed.get("movies") or []
+        free = listed.get("available_frames")
+        if not isinstance(free, int):
+            raise ControllerError("%s did not say how much room it has for effects." % self.name)
+        most = listed.get("max") if isinstance(listed.get("max"), int) else None
+        return movies, free, most
+
+    def movie_rate(self):
+        """The most frames a second the controller plays from its own memory: what it says in gestalt (13 on a
+        400-light Gen 2 string). Faster movies are stored whole but played wrong: long stretches of one colour."""
+        g = self.call("GET", "gestalt")
+        rates = [float(g[k]) for k in ("frame_rate", "measured_frame_rate") if isinstance(g.get(k), (int, float)) and g[k] > 0]
+        return max(1, int(min(rates))) if rates else 12      # 12: the Twinkly app's own movies, when it does not say
+
+    def store_movie(self, name, unique_id, data, frames, fps):
+        """Adds a movie to the effects kept on the controller itself, which it plays without this server. data is
+        frames * leds * bytes_per_led, in the same byte order as the live feed."""
+        if len(data) != frames * self.leds * self.bytes_per_led:
+            raise ControllerError("The effect does not match %s." % self.name)
+        # Off first, as the Twinkly app does (InstallMovieOnObjectUseCase). A controller that is shown frames
+        # while it takes a movie can say it has all of it and still play another movie's old frames in places.
+        if self.call("GET", "led/mode").get("mode") != "off":
+            self.set_mode("off")
+        self.call("POST", "movies/new", {"name": name[:self.MOVIE_NAME], "unique_id": unique_id,
+                                         "descriptor_type": "rgbw_raw" if self.bytes_per_led == 4 else "rgb_raw",
+                                         "leds_per_frame": self.leds, "frames_number": frames, "fps": fps})
+        # About 1.6 MB a minute of a 400-light string at 1 fps: allow a slow WiFi plenty of time.
+        reply = self.call("POST", "movies/full", bytes(data), wait=max(TIMEOUT, 15 + len(data) // 50000),
+                          content_type="application/octet-stream")
+        if reply.get("frames_number") not in (None, frames):
+            raise ControllerError("%s stored %s of the %d frames." % (self.name, reply.get("frames_number"), frames))
+
+    def delete_movie(self, unique_id):
+        """Deletes one movie kept on the controller, as the Twinkly app does: out of movie (or playlist) mode first,
+        then DELETE movies/<unique id>; the controller refuses (HTTP 412) while it plays from its own memory, and
+        for the movie it has as current.
+        A movie that was playing and is kept starts again. Returns False if it was not there."""
+        movies, _, _ = self.movie_room()
+        match = next((m for m in movies if str(m.get("unique_id", "")).upper() == unique_id.upper()), None)
+        if match is None:
+            return False
+        mode = self.call("GET", "led/mode")
+        playing, current = mode.get("mode"), str(mode.get("unique_id") or "").upper()
+        if playing != "off":                        # off first, as the Twinkly app does (DeleteMovieUseCase)
+            self.set_mode("off")
+        # The controller also refuses (HTTP 412) to delete its current movie, even with the lights off: make another
+        # one current first. Nothing shows, the lights are off.
+        chosen = str(self.call("GET", "movies/current").get("unique_id") or "").upper()
+        other = next((m for m in movies if m is not match and m.get("id") is not None), None)
+        if chosen == unique_id.upper() and other is not None:
+            self.call("POST", "movies/current", {"id": other["id"]})
+        try:
+            self.call("DELETE", "movies/" + match["unique_id"])
+        except ControllerError as e:
+            if "HTTP 412" in str(e) and chosen == unique_id.upper() and other is None:
+                raise ControllerError("%s will not delete the only effect it has left, as it is also its current one. "
+                                      "Store another effect on it first, or delete this one in the Twinkly app." % self.name) from e
+            if "HTTP 412" in str(e):
+                raise ControllerError("%s is busy and cannot delete effects right now. Switch the lights off and try again." % self.name) from e
+            raise
+        if playing == "movie" and current and current != unique_id.upper():
+            try:
+                self.play_stored(current)
+            except ControllerError as e:
+                note("%s: could not go back to the effect it was playing: %s" % (self.name, e))
+        return True
 
     def describe(self):
         """A line for the problem report: what the device says it is, asked just now."""
@@ -1180,6 +1296,193 @@ def member_key(c):
     return hashlib.sha256(json.dumps(bits).encode()).hexdigest()[:32]
 
 
+# The white LED of four-color (RGBW) Twinkly lights. Studio frames give each light red, green, blue and a white that
+# is the 3000 K warm white (#ffb16e) the Effect Wizard takes the white LED to be. On a four-color device with its
+# White LED switched on, every color's shared white part is moved to the white LED, calibrated per device: its
+# color temperature, how bright it is next to red, green and blue together, and how much of the white it takes.
+# Worked out once for each design when it is cut into the device's frames, never while playing.
+WHITE_DEFAULT = {"on": True, "kelvin": 3000, "gain": 1.0, "amount": 1.0}
+WHITE_KELVIN = (2000, 6500)
+WHITE_GAIN = (0.3, 2.0)
+
+
+def kelvin_rgb(k):
+    """The color of a white of k kelvin, 0 to 255 for each. The same sums as kelvin() in runtime/Compose.js: keep the two alike."""
+    t = max(1000, min(12000, float(k) or 3000)) / 100
+    r = 255 if t <= 66 else 329.698727446 * (t - 60) ** -0.1332047592
+    g = 99.4708025861 * math.log(t) - 161.1195681661 if t <= 66 else 288.1221695283 * (t - 60) ** -0.0755148492
+    b = 255 if t >= 66 else 0 if t <= 19 else 138.5177312231 * math.log(t - 10) - 305.0447927307
+    return tuple(max(0, min(255, int(math.floor(v + 0.5)))) for v in (r, g, b))
+
+
+WARM_RGB = kelvin_rgb(3000)          # what a Studio frame's white means
+
+
+def tidy_white(given):
+    """A device's white calibration as config.json keeps it, or None for the defaults."""
+    if not isinstance(given, dict):
+        return None
+    out = dict(WHITE_DEFAULT)
+    if type(given.get("on")) is bool:
+        out["on"] = given["on"]
+    k = given.get("kelvin")
+    if type(k) is int and WHITE_KELVIN[0] <= k <= WHITE_KELVIN[1]:
+        out["kelvin"] = k
+    for key, (low, high) in (("gain", WHITE_GAIN), ("amount", (0.0, 1.0))):
+        v = given.get(key)
+        if type(v) in (int, float) and low <= v <= high:
+            out[key] = round(float(v), 3)
+    return out
+
+
+# Red, green and blue of Twinkly lights are not as alike as a screen's: a purple easily looks blue on them. Each
+# device's balance dims green and blue (or red) so its colors look as they do on the screen. 1 is as it is.
+BALANCE_DEFAULT = {"red": 1.0, "green": 1.0, "blue": 1.0}
+BALANCE_RANGE = (0.3, 1.0)
+CHANNELS = ("red", "green", "blue")
+
+
+# Cheap LEDs also lose red faster than blue as they are dimmed: a purple that is right at full brightness turns blue
+# when dim. So a balance can have a second set of the same three, "dim", for a quarter of full brightness (as the
+# eye sees it). Between the two, and below a quarter, each color follows its own curve through both: what is known
+# as a gamma per color, set by eye at two brightness levels instead of as numbers. Without "dim" the balance is the
+# same at every brightness.
+DIM_LEVEL = 0.25
+TEST_LEVELS = (25, 50, 100)
+
+
+def tidy_channels(given, base=BALANCE_DEFAULT):
+    out = dict(base)
+    for key in CHANNELS:
+        v = given.get(key)
+        if type(v) in (int, float) and BALANCE_RANGE[0] <= v <= BALANCE_RANGE[1]:
+            out[key] = round(float(v), 3)
+    return out
+
+
+def tidy_balance(given):
+    """A device's color balance as config.json keeps it, or None for the default."""
+    if not isinstance(given, dict):
+        return None
+    out = tidy_channels(given)
+    dim = given.get("dim")
+    if isinstance(dim, dict):
+        dim = tidy_channels(dim, out)              # what it leaves out (or gets wrong) is as at full
+        if dim != out:
+            out["dim"] = dim
+    return None if out == BALANCE_DEFAULT else out
+
+
+def balance_of(c):
+    """The color balance of a Twinkly device, or None for other lights (a Hue bridge or Govee light balances its own)."""
+    if getattr(c, "kind", "twinkly") != "twinkly":
+        return None
+    out = dict(getattr(c, "balance", None) or BALANCE_DEFAULT)
+    if "dim" in out:
+        out["dim"] = dict(out["dim"])
+    return out
+
+
+def balance_curves(bal):
+    """For red, green and blue: (balance at full brightness, power). At eye level x (0 to 1) the color is dimmed by
+    balance * x ** power, which is the dim balance at DIM_LEVEL. The same sums as curvesOf in rgbw.js."""
+    bal = bal or BALANCE_DEFAULT
+    dim = bal.get("dim") or bal
+    return [(bal[k], math.log(dim[k] / bal[k]) / math.log(DIM_LEVEL) if dim[k] != bal[k] else 0.0) for k in CHANNELS]
+
+
+def level_gain(curve, x):
+    """How much one color is dimmed at eye level x, on the curve from balance_curves."""
+    full, power = curve
+    return full * min(1.0, x) ** power if power and x > 0 else full
+
+
+def has_white(c):
+    return getattr(c, "kind", "twinkly") == "twinkly" and c.bytes_per_led == 4
+
+
+def white_of(c):
+    """The white calibration of a four-color device, or None for one without a white LED."""
+    if not has_white(c):
+        return None
+    return dict(getattr(c, "white", None) or WHITE_DEFAULT)
+
+
+def white_mark():
+    """The white calibration and color balance of every Twinkly device: designs are drawn again when either changes."""
+    marks = [[member_key(c), w["on"], w["kelvin"], w["gain"], w["amount"]] for c in CONTROLLERS for w in [white_of(c)] if w and w["on"]]
+    marks += [[member_key(c), [b[k] for k in CHANNELS]] + ([[b["dim"][k] for k in CHANNELS]] if "dim" in b else [])
+              for c in CONTROLLERS for b in [balance_of(c)] if b and b != BALANCE_DEFAULT]
+    return hashlib.sha1(json.dumps(marks).encode()).hexdigest()[:12] if marks else ""
+
+
+def white_light(cal):
+    """The light of the white LED at full, as red, green and blue at full would give it (linear, 0 to 1 and more)."""
+    return [(v / 255.0) ** 2.5 * cal["gain"] for v in kelvin_rgb(cal["kelvin"])]
+
+
+def white_mixer(cal, bal=None):
+    """A function from a Studio frame's r, g, b, w (0-255, as the eye should see them) to the device's own w, r, g, b
+    bytes for the LEDs, with the white LED calibrated by cal and red, green and blue balanced by bal. Already
+    corrected for real LEDs (no GAMMA after it)."""
+    wc, amount, warm = white_light(cal), cal["amount"], [v / 255.0 for v in WARM_RGB]
+    curves = balance_curves(bal)
+    seen = {}
+
+    def mix(key):
+        out = seen.get(key)
+        if out is None:
+            r, g, b, w = key
+            level = [(v / 255.0) + w / 255.0 * k for v, k in zip((r, g, b), warm)]
+            light = [x ** 2.5 for x in level]
+            share = min(1.0, amount * min(l / c for l, c in zip(light, wc))) if amount > 0 else 0.0
+            rgb = [max(0, min(255, int((l - share * c) * level_gain(cv, x) * 255.0 + 1e-9)))
+                   for l, c, cv, x in zip(light, wc, curves, level)]
+            out = seen[key] = bytes([int(share * 255.0 + 1e-9)] + rgb)
+        return out
+    return mix
+
+
+def balance_mixer(c, bal):
+    """Like white_mixer, for a Twinkly device whose white LED (if it has one) only shows the Effect Wizard's whites:
+    its red, green and blue corrected for real LEDs each by their own share of the balance."""
+    tables = [bytes(int((v / 255.0) ** 2.5 * level_gain(cv, v / 255.0) * 255.0) for v in range(256)) for cv in balance_curves(bal)]
+    seen, four = {}, c.bytes_per_led == 4
+
+    def mix(key):
+        out = seen.get(key)
+        if out is None:
+            r, g, b, w = key
+            if four:                                 # four-color strings take white first
+                out = bytes([GAMMA[w], tables[0][r], tables[1][g], tables[2][b]])
+            else:                                    # the white LED's warm white made from the colors, as split_frames does
+                r, g, b = min(255, r + w), min(255, g + (w * 178 >> 8)), min(255, b + (w * 111 >> 8))
+                out = bytes([tables[0][r], tables[1][g], tables[2][b]])
+            seen[key] = out
+        return out
+    return mix
+
+
+def device_mixer(c, cal=None, bal=None, force=False):
+    """The function that makes a Studio color (r, g, b, w) into this device's own bytes, with its white LED and color
+    balance; None where the plain conversion in split_frames gives the same (unless force). cal and bal stand in
+    for the device's own, to show a calibration before it is saved."""
+    if getattr(c, "kind", "twinkly") != "twinkly":
+        return None
+    cal = cal if cal is not None else white_of(c)
+    bal = bal if bal is not None else balance_of(c)
+    if cal and cal["on"]:
+        return white_mixer(cal, bal)
+    if bal != BALANCE_DEFAULT or force:
+        return balance_mixer(c, bal)
+    return None
+
+
+def mixed_frames(led, mix):
+    """One frame of Studio colors (r, g, b, w per light) as a device's own bytes, color by color."""
+    return b"".join(mix(tuple(led[i:i + 4])) for i in range(0, len(led), 4))
+
+
 TWINKLY_RATES = (9, 12, 15, 20, 25, 30, 40)
 
 
@@ -1208,13 +1511,16 @@ def device_rate(c):
             error = "Could not send frames to this device."
         elif timing and timing.fps == fps:
             warning = timing.warning and time.perf_counter() - timing.last < 5
-    return {"target": member_key(c), "fps": fps, "timingWarning": warning, "streamError": error}
+    rssi = None if c.down else getattr(c, "signal_now", lambda: None)()
+    return {"target": member_key(c), "fps": fps, "timingWarning": warning, "streamError": error,
+            "rssi": rssi, "signal": signal_word(rssi) if rssi is not None else None, "white": white_of(c),
+            "balance": balance_of(c)}
 
 
 def frame_rates():
     rows = [{"index": i, "name": c.name, **device_rate(c)}
             for i, c in enumerate(CONTROLLERS) if c.kind == "twinkly"]
-    return {"devices": rows, "fps": max((d["fps"] for d in rows), default=None)}
+    return {"devices": rows, "fps": max((d["fps"] for d in rows), default=None), "whiteMark": white_mark()}
 
 
 def frame_rate_settings(body=None):
@@ -1237,6 +1543,171 @@ def frame_rate_settings(body=None):
                 if watch and not watch.failed:
                     STREAMER.timing.pop(c, None)
         return dict(frame_rates(), map=map_mark())
+
+
+def white_device(target):
+    """The Twinkly device a calibration is for."""
+    matches = [c for c in CONTROLLERS if getattr(c, "kind", "twinkly") == "twinkly" and member_key(c) == target]
+    if len(matches) != 1:
+        raise MapChanged("Choose the device again.")
+    return matches[0]
+
+
+WHITE_KEYS = ("on", "kelvin", "gain", "amount")
+
+
+def white_asked(body, base):
+    """The white calibration a request asks for, checked, over the one the device has."""
+    out = dict(base)
+    if "on" in body:
+        if type(body["on"]) is not bool:
+            raise StudioError("Switch the white LED on or off.")
+        out["on"] = body["on"]
+    if "kelvin" in body:
+        k = body["kelvin"]
+        if type(k) is not int or not WHITE_KELVIN[0] <= k <= WHITE_KELVIN[1] or k % 100:
+            raise StudioError("Choose a color temperature from 2000 K to 6500 K.")
+        out["kelvin"] = k
+    for key, (low, high), text in (("gain", WHITE_GAIN, "Choose a brightness from 30% to 200%."),
+                                   ("amount", (0.0, 1.0), "Choose how much white from 0% to 100%.")):
+        if key in body:
+            v = body[key]
+            if type(v) not in (int, float) or not low <= v <= high:
+                raise StudioError(text)
+            out[key] = round(float(v), 3)
+    return out
+
+
+def balance_asked(body, base):
+    """The color balance a request asks for, checked, over the one the device has."""
+    out = dict(base)
+    for key in CHANNELS:
+        if key in body:
+            v = body[key]
+            if type(v) not in (int, float) or not BALANCE_RANGE[0] <= v <= BALANCE_RANGE[1]:
+                raise StudioError("Choose %s from 30%% to 100%%." % key)
+            out[key] = round(float(v), 3)
+    if "dim" in body:                                # None: the same balance at every brightness
+        dim = body["dim"]
+        if dim is None:
+            out.pop("dim", None)
+        elif isinstance(dim, dict):
+            was = dict(out.get("dim") or {k: out[k] for k in CHANNELS})
+            for key in CHANNELS:
+                if key in dim:
+                    v = dim[key]
+                    if type(v) not in (int, float) or not BALANCE_RANGE[0] <= v <= BALANCE_RANGE[1]:
+                        raise StudioError("Choose %s when dim from 30%% to 100%%." % key)
+                    was[key] = round(float(v), 3)
+            out["dim"] = was
+        else:
+            raise StudioError("Choose the balance when dim.")
+    if "dim" in out and all(out["dim"][k] == out[k] for k in CHANNELS):
+        del out["dim"]                               # the same as at full brightness
+    return out
+
+
+def level_asked(body, default):
+    """The brightness a calibration test is shown at, as the eye sees it (0.25, 0.5 or 1)."""
+    level = body.get("level", default)
+    if type(level) is not int or level not in TEST_LEVELS:
+        raise StudioError("Choose a test brightness of 25%, 50% or 100%.")
+    return level / 100.0
+
+
+def calibration_asked(c, body):
+    """(white calibration or None, color balance) a request asks for on device c."""
+    cal = white_of(c)
+    if cal is None and any(k in body for k in WHITE_KEYS):
+        raise StudioError("This device has no white LED.")
+    return (white_asked(body, cal) if cal else None), balance_asked(body, balance_of(c))
+
+
+def white_settings(body=None):
+    """The white LED of each four-color device (on or off, and calibrated) and the color balance of each Twinkly
+    device. Changing either draws the designs again."""
+    with ACTION:
+        if not SCENE.get("alive", True):                # noqa: F821
+            raise MapChanged("Choose a scene again.")
+        if body is not None:
+            c = white_device(body.get("target"))
+            cal, bal = calibration_asked(c, body)
+            changes = {}
+            if cal is not None and cal != white_of(c):
+                changes["white"] = cal
+            if bal != balance_of(c):
+                changes["balance"] = bal
+            if changes:
+                rewrite_device(c, **changes)
+                if "white" in changes:
+                    c.white = cal
+                    note("White LED of %s: %s, %d K, brightness %d%%, %d%% of the white" % (
+                        c.name, "on" if cal["on"] else "off", cal["kelvin"], round(cal["gain"] * 100), round(cal["amount"] * 100)))
+                if "balance" in changes:
+                    c.balance = tidy_balance(bal)
+                    note("Color balance of %s: red %d%%, green %d%%, blue %d%%%s" % (
+                        c.name, *(round(bal[k] * 100) for k in CHANNELS),
+                        "; when dim red %d%%, green %d%%, blue %d%%" % tuple(round(bal["dim"][k] * 100) for k in CHANNELS)
+                        if "dim" in bal else ""))
+                redraw_soon()                       # (the designs with kept frames are made again here, not in LED Studio)
+        return dict(frame_rates(), map=map_mark())
+
+
+def white_test_block(c, cal, bal=None, level=0.5):
+    """Runs of five lights, by turns the white LED alone at level (as the eye sees it, half unless told) and the same
+    white made from red, green and blue: calibrated well, the two look alike. At full, a white LED brighter than red,
+    green and blue together cannot be matched by them."""
+    wc, curves = white_light(cal), balance_curves(bal)
+    part = level ** 2.5
+    made = [min(255, int(v * part * level_gain(cv, (v * part) ** 0.4) * 255.0)) for v, cv in zip(wc, curves)]
+    alone, mixed = bytes([int(part * 255.0), 0, 0, 0]), bytes([0] + made)
+    return b"".join(alone if (i // 5) % 2 == 0 else mixed for i in range(c.leds))
+
+
+def color_test_block(c, color, cal, bal, level=1.0):
+    """The whole device in one color at level (as the eye sees it), as an effect would show it with this calibration."""
+    if not isinstance(color, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
+        raise StudioError("Choose a test color.")
+    v = int(color[1:], 16)
+    mix = device_mixer(c, cal or {"on": False}, bal, force=True)
+    return mix(tuple(int(x * level + 0.5) for x in ((v >> 16) & 255, (v >> 8) & 255, v & 255)) + (0,)) * c.leds
+
+
+def white_test(body):
+    """Shows a calibration test on one device while its calibration is being chosen; nothing is saved. mode "white":
+    the white LED next to red, green and blue; mode "color": the whole device in one color."""
+    action, owner = body.get("action"), body.get("owner")
+    if not isinstance(owner, str) or not re.fullmatch(r"[a-zA-Z0-9-]{8,64}", owner):
+        raise StudioError("Invalid calibration session.")
+    with MAPS_LOCK, ACTION:
+        if action == "stop":
+            if LOCATOR and LOCATOR["owner"] == owner:
+                stop_locator()
+            return {"stopped": True}
+        c = white_device(body.get("target"))
+        active = locating(c)
+        if action == "keep":
+            if not active or active["owner"] != owner:
+                raise StudioError("The test ended. Show it again to see the lights.")
+            active["until"] = time.monotonic() + LOCATOR_SECONDS
+            return {"showing": True}
+        if action != "show":
+            raise StudioError("Unknown calibration action.")
+        cal, bal = calibration_asked(c, body)
+        if body.get("mode", "white") == "color":
+            # Red, green and blue alone, without the white LED: it is their balance being chosen (a white or pastel
+            # would otherwise be shown mostly by the white LED). The white LED is compared with them in mode "white".
+            block = color_test_block(c, body.get("color"), None, bal, level_asked(body, 100))
+        elif cal is None:
+            raise StudioError("This device has no white LED.")
+        else:
+            block = white_test_block(c, cal, bal, level_asked(body, 50))
+        if active and active["owner"] == owner:
+            active["block"] = block
+            active["until"] = time.monotonic() + LOCATOR_SECONDS
+        else:
+            start_locator(c, owner, block)
+        return {"showing": True}
 
 
 def twinkly_identity(uid):
@@ -1264,6 +1735,8 @@ def make_controller(entry):
         device.gen1 = entry.get("gen1") is True
         fps = entry.get("playbackFps")
         device.playback_fps = fps if type(fps) is int and fps in TWINKLY_RATES else None
+        device.white = tidy_white(entry.get("white"))
+        device.balance = tidy_balance(entry.get("balance"))
         protocol = entry.get("rt_version")
         device.rt_version = protocol if type(protocol) is int and protocol in (1, 2) else (2 if device.gen1 else 3)
     device.spacing = tidy_spacing(entry.get("spacing")) or 0        # the distance between its lights, where it was told
@@ -1370,6 +1843,9 @@ def on_all(fn, controllers=None):
 ENDS_ID = "ENDS"            # not a design id, so it can never be mistaken for one in the library
 PREVIEW_ID = "PREVIEW"      # what LED Studio is trying out on the tree; held in memory, never in the library
 PREVIEW = {"design": None, "beat": 0.0, "since": 0.0, "session": "", "cancelled": []}
+COLOR_ID = "COLOR"          # every light in one color, chosen on the Remote; the color is kept in this scene's memory
+COLOR = re.compile(r"#[0-9a-fA-F]{6}\Z")
+COLOR_DEFAULT = "#ffb16e"   # the 3000 K warm white, until another color is chosen
 END_LEDS = 3                # how many lights to light at the far end of each strand
 # name, the color as the page shows it, and the values sent to the lights for it
 END_COLORS = [("red", "#ff3b30", (255, 0, 0)), ("green", "#30d158", (0, 255, 0)), ("blue", "#3b82ff", (0, 19, 255)),
@@ -1420,6 +1896,24 @@ def ends_design():
         starts.append(len(data))
         data += block
     return {"id": ENDS_ID, "frames": 1, "fps": 4.0, "data": bytes(data), "starts": starts}
+
+
+def chosen_color():
+    """The color last chosen on the Remote for this scene, as #rrggbb."""
+    color = recall().get("color")
+    return color.lower() if isinstance(color, str) and COLOR.match(color) else COLOR_DEFAULT
+
+
+def color_design():
+    """A still picture: every light of the scene in the chosen color, as the eye should see it. It goes the same way
+    as a Studio frame does, so each device's white LED and color balance are used as calibrated."""
+    v = int(chosen_color()[1:], 16)
+    blocks, _ = split_frames(bytes(((v >> 16) & 255, (v >> 8) & 255, v & 255, 0)) * sum(c.leds for c in CONTROLLERS))
+    starts, at = [], 0
+    for block in blocks:
+        starts.append(at)
+        at += len(block)
+    return {"id": COLOR_ID, "frames": 1, "fps": 12.0, "data": b"".join(blocks), "starts": starts, "liveFps": render_fps()}
 
 
 # ---------- the library: designs kept here and played by streaming ----------
@@ -1604,11 +2098,22 @@ class OutputTiming:
 class FeedStats:
     """Count complete sends separately from scheduler ticks. UDP can't tell us what a light displayed."""
 
+    HICCUP = 2.0        # a gap between two sends this many frames long is written down, even without Detailed logging
+    HICCUP_QUIET = 10.0  # seconds between two such lines for one output; the ones in between are counted
+
     def __init__(self, now, timing=None):
         self.timing = timing if timing is not None else {}
         self.last = now
         self.sent_at = [now] * len(CONTROLLERS)
+        # Per output, what happened since its last completed send: the reasons a gap can have.
+        self.between = [self.fresh() for c in CONTROLLERS]
+        self.hiccup_at = [None] * len(CONTROLLERS)
+        self.hushed = [0] * len(CONTROLLERS)
         self.reset(now)
+
+    @staticmethod
+    def fresh():
+        return dict(skipped=0, limited=0, error=0, late=0.0, drawing=0.0, sending=0.0)
 
     def reset(self, now):
         self.since = now
@@ -1628,9 +2133,23 @@ class FeedStats:
             return now
         return due
 
-    def record(self, index, result, fps=None):
+    def record(self, index, result, fps=None, why=None):
+        """why, from the feed: period (the seconds one frame should take), late (how long after its deadline the
+        frame was started), drawing and sending (how long each took). With it, a long gap is written down."""
         counts = self.outputs[index]
         c = CONTROLLERS[index]
+        between = self.between[index]
+        if result in ("skipped", "limited", "error"):
+            between[result] += 1
+        if why:
+            for part in ("late", "drawing", "sending"):
+                between[part] = max(between[part], why.get(part, 0.0))
+        if result == "sent" and why and why.get("period"):
+            gap = time.perf_counter() - self.sent_at[index]
+            if gap > why["period"] * self.HICCUP:
+                self.hiccup(index, gap, why["period"])
+        if result == "sent":
+            self.between[index] = self.fresh()
         if result == "skipped" or (not fps and result != "error"):
             # A skipped frame breaks a timing sample but says nothing about
             # whether a failed socket has recovered.
@@ -1655,6 +2174,38 @@ class FeedStats:
                 else:
                     watch.sent(now)
         counts[result] += 1
+
+    def hiccup(self, index, gap, period):
+        """One line for a send that came too long after the one before it, with what this server saw in between.
+        A light can still stutter without one: UDP lost on the WiFi is never seen here."""
+        now = time.perf_counter()
+        last = self.hiccup_at[index]
+        if last is not None and now - last < self.HICCUP_QUIET:
+            self.hushed[index] += 1
+            return
+        self.hiccup_at[index] = now
+        b, ms = self.between[index], lambda s: round(s * 1000)
+        reasons = []
+        if b["error"]:
+            reasons.append("%d sends failed (the network refused them)" % b["error"])
+        if b["skipped"]:
+            reasons.append("%d frames skipped (the light was being asked something, or signing in again)" % b["skipped"])
+        if b["limited"]:
+            reasons.append("%d frames held back by the light's own rate limit" % b["limited"])
+        if b["late"] > period:
+            reasons.append("the feed started a frame %d ms late (this computer or Python paused)" % ms(b["late"]))
+        if b["drawing"] > period:
+            reasons.append("preparing a frame took %d ms" % ms(b["drawing"]))
+        if b["sending"] > period:
+            reasons.append("handing a frame to the network took %d ms" % ms(b["sending"]))
+        hushed, self.hushed[index] = self.hushed[index], 0
+        c = CONTROLLERS[index]
+        note("Hiccup on output %d %s (%s): %d ms between two frames, %d ms expected. %s. Longest wait %d ms, drawing %d ms, sending %d ms%s%s" % (
+            index + 1, c.kind, getattr(c, "name", "?"), ms(gap), ms(period),
+            ("; ".join(reasons)[:1].upper() + "; ".join(reasons)[1:]) if reasons else "No cause seen in this server",
+            ms(b["late"]), ms(b["drawing"]), ms(b["sending"]),
+            "; %d more since the last such line" % hushed if hushed else "",
+            "; WiFi signal %d dBm (%s)" % (c.signal_now(), signal_word(c.signal_now())) if getattr(c, "signal_now", lambda: None)() is not None else ""))
 
     def log(self, now, cur, nxt, rates=None):
         seconds = now - self.since
@@ -1719,6 +2270,8 @@ class Streamer:
     def load(uid):
         if uid == ENDS_ID:
             return ends_design()
+        if uid == COLOR_ID:
+            return color_design()
         if uid == PREVIEW_ID:
             if not PREVIEW["design"]:
                 raise ValueError("nothing to preview")
@@ -1831,7 +2384,7 @@ class Streamer:
         """Starts streaming a design, or fades to it if something is already streaming."""
         if not SCENE.get("alive", True):  # noqa: F821
             return ["Choose a scene again."]
-        if uid not in (ENDS_ID, PREVIEW_ID) and not in_room() and room_design(uid):
+        if uid not in (ENDS_ID, PREVIEW_ID, COLOR_ID) and not in_room() and room_design(uid):
             return ["These lights are outside the scene."]
         if not CONTROLLERS:
             return ["The lights have not been set up yet. Open LED Studio on a computer to set them up."]
@@ -2002,6 +2555,7 @@ class Streamer:
                 # equal 66.7 ms gaps. Dropping every fourth tick would alternate 50 and 100 ms.
                 # Group near-identical deadlines to absorb floating-point rounding.
                 active = [i for i, deadline in enumerate(deadlines) if deadline <= now + 1e-6]
+                scheduled = {ci: deadlines[ci] for ci in active}     # before catching up moves them: for hiccups
                 fastest = rates.index(max(rates))
                 for ci in active:
                     if ci == fastest:             # keep feed diagnostics on the fastest output's clock
@@ -2037,7 +2591,7 @@ class Streamer:
                         else:
                             scene_from = now
                             self.error = "No other playlist effects are available on these lights."
-                    if want and (want != cur["id"] or want == PREVIEW_ID):       # a new preview replaces the one showing
+                    if want and (want != cur["id"] or want in (PREVIEW_ID, COLOR_ID)):  # a new preview, or color, replaces the one showing
                         try:
                             nxt, fade_from = loaded or self.load(want), now
                             nxt_origin = clock.origin if synced else elapsed
@@ -2091,6 +2645,7 @@ class Streamer:
                     if c in failures or not c.ready():
                         stats.record(ci, "skipped")
                         continue
+                    began = time.perf_counter()
                     # Sample the same animation clock at the device's own deadline.
                     # Blend across source frames when a device's rate differs from the recording.
                     elapsed = clock.at(deadlines[ci])
@@ -2104,7 +2659,12 @@ class Streamer:
                         else:
                             keep = 256 - weight
                             block = bytes((x * keep + y * weight) >> 8 for x, y in zip(block, other))
-                    stats.record(ci, send(c, output_frame(c, block)), rates[ci] if cur.get("liveFps") else None)
+                    block = output_frame(c, block)
+                    sending = time.perf_counter()
+                    result = send(c, block)
+                    why = dict(period=1.0 / rates[ci], late=max(0.0, began - scheduled[ci]),
+                               drawing=sending - began, sending=time.perf_counter() - sending)
+                    stats.record(ci, result, rates[ci] if cur.get("liveFps") else None, why)
                 # If someone picked an effect in the Twinkly app, the leader has left live mode: step aside.
                 # Asked in the background every few seconds, so a slow or missing leader never stalls the feed.
                 if check is not None and check.done():
@@ -2219,10 +2779,12 @@ def needs_render_mark(script):
     return False
 
 
-def map_mark(camera=False):
+def map_mark(camera=False, calibration=True):
     """A fingerprint of the inputs to a drawing, including the rate of the shared frames. The height the map is drawn at
     ("tall") is no part of it, so that choosing another Height does not call for every design to be drawn again
-    (a design is colors for each light; only its small picture depends on the height: see layout_tall)."""
+    (a design is colors for each light; only its small picture depends on the height: see layout_tall).
+    calibration=False leaves out the white LED and color balance: what LED Studio itself draws does not depend on
+    them, only how the server turns those colors into each device's bytes (see shape_mark)."""
     try:
         with open(LAYOUT, "rb") as f:
             raw = f.read()
@@ -2243,10 +2805,18 @@ def map_mark(camera=False):
             fps = render_fps()
             if fps:
                 layout["playbackFps"] = fps
+            white = white_mark() if calibration else ""
+            if white:                                       # (so a scene with no white LED keeps the mark it had)
+                layout["white"] = white
             raw = json.dumps(layout, sort_keys=True, separators=(",", ":")).encode("utf-8")
     except ValueError:
         pass
     return hashlib.sha1(raw).hexdigest()[:16]
+
+
+def shape_mark():
+    """The map mark without the calibration: designs drawn for the same shape can be made again by the server alone."""
+    return map_mark(calibration=False)
 
 
 def legacy_map_marks(here):
@@ -2327,6 +2897,7 @@ def layout_snapshot():
             layout["revision"] = map_mark()
             layout["memberKeys"] = [member_key(c) for c in CONTROLLERS]
             layout["playbackFps"] = render_fps()
+            layout["whiteMark"] = white_mark()
         return layout
 
 
@@ -2449,7 +3020,11 @@ def install_design(files, finish=None, archive=None):
                 pass
 
 
-def save_design(uid, query, raw, expected=None, assets=None, room=None, redraw_by=None, outline=False, sync=None):
+def save_design(uid, query, raw, expected=None, assets=None, room=None, redraw_by=None, outline=False, sync=None,
+                studio=None):
+    """Stores a design's frames (raw: each device's own bytes) and what goes with it. studio is LED Studio's own
+    frames for it, packed by pack_studio_frames, kept so the server can make the bytes again for a new calibration
+    (see redraw_for_calibration); a design saved without them is drawn again by LED Studio, as before."""
     name = (query.get("name") or ["Design"])[0][:60]
     try:
         fps, frames = float(query["fps"][0]), int(query["frames"][0])
@@ -2500,9 +3075,21 @@ def save_design(uid, query, raw, expected=None, assets=None, room=None, redraw_b
                 meta["liveFps"] = rate
             if outline:
                 meta["outlineRenderer"] = OUTLINE_RENDERER
-        install_design([(frames_at, raw), *(assets or []), (about_at, json.dumps(meta).encode())])
+        files = [(frames_at, raw), *(assets or [])]
+        if studio is not None:
+            # (for the shape the design was drawn for: the map mark asked for is the one in force here, see check_map)
+            meta["raw"] = {"shape": shape_mark(), "size": len(studio), "sum": hashlib.sha1(studio).hexdigest()[:16]}
+            files.append((studio_frames_path(uid), studio))
+        install_design(files + [(about_at, json.dumps(meta).encode())])
+        if studio is None:
+            # Kept frames of an earlier version would no longer match these bytes (and are not used without "raw").
+            try:
+                os.remove(studio_frames_path(uid))
+            except OSError:
+                pass
         REDRAW["failed"].pop(uid, None)
         REDRAW["held"].pop(uid, None)
+        RESPLIT["failed"].pop(uid, None)
         # Automatic redraws can replace a playing loop without re-authenticating
         # the lights or restarting a playlist for every frame-rate change.
         if redraw_by:
@@ -2590,20 +3177,27 @@ def playing_revision(uid):
 def get_state(redraw_only=False):
     # a design can be edited from the page when its script was sent along with it
     sorted_into = SCENE["categories"]()             # noqa: F821  the categories made in LED Studio, and what is in each
-    here, rate = map_mark(), render_fps()
+    here, rate, shape = map_mark(), render_fps(), shape_mark()
     designs = library_designs(include_stale=True)
+    # (one out of date only for a new calibration is not old: the server draws it again itself)
+    by_server = {m["id"] for m in designs if server_redraws(m, here, shape, rate)}
     unavailable = {m["id"] for m in designs if m.get("_needsFrames")}
     effects = [{"id": m["id"], "name": m.get("name") or "Design", "preview": preview_version(m["id"]), "library": True,
                 "room": m.get("room") is True,
                 "editable": os.path.exists(os.path.join(LIBRARY, m["id"] + ".js")),
-                "old": m["id"] in unavailable or needs_redraw(m, here, rate),
+                "old": (m["id"] in unavailable or needs_redraw(m, here, rate)) and m["id"] not in by_server,
                 "skip": REDRAW["failed"].get(m["id"]) == here,                   # ... and a page could not draw it again (redraw_claim)
                 "cats": sorted_into["effects"].get(m.get("name") or "", [])}
                for m in designs]
+    first = redraw_first() if any(e["old"] for e in effects) else ()
     for effect, meta in zip(effects, designs):
         if effect["old"]:
             effect["generation"] = design_generation(effect["id"])
             effect["room"] = room_design(effect["id"], meta)
+            if effect["id"] in first:
+                effect["first"] = True              # (a page draws these again before the others)
+    if by_server:
+        redraw_soon()
     stale = sum(e["old"] for e in effects)
     if redraw_only:
         # A phone that mapped another scene needs its designs, without polling its controllers.
@@ -2614,7 +3208,7 @@ def get_state(redraw_only=False):
     def read(c):
         return c.status(c is CONTROLLERS[0])
 
-    results, errors = on_all(read)
+    results, errors = ({}, []) if paused() else on_all(read)
     errors = list(dict.fromkeys(errors))            # each problem once
     expires, problem = SCENE.get("sync_problem", (0, ""))
     if expires > time.monotonic():
@@ -2646,7 +3240,8 @@ def get_state(redraw_only=False):
     if finding or previewing:
         current = None
     devices = [{"name": d["name"], "product": d["product"], "leds": d["leds"], "kind": d["kind"], "strands": len(d["strands"]),
-                "color": {"name": d["color"][0], "css": d["color"][1]} if d["color"] else None, "online": c in results}
+                "color": {"name": d["color"][0], "css": d["color"][1]} if d["color"] else None,
+                "online": c in results or (paused() and not c.down)}
                for c, d in zip(CONTROLLERS, TREE)]
     for c, device in zip(CONTROLLERS, devices):
         if c.kind == "twinkly":
@@ -2667,7 +3262,11 @@ def get_state(redraw_only=False):
         # Keep basic controls available while the saved lists are being recovered.
         lists = []
         errors.append("Could not read playlists. Check playlists.json.")
+    # The effect playing can be kept on the Twinkly controllers themselves: the Remote offers it, and shows when it is.
+    storable = current in library_ids and store_blocked() is None
     return {"on": is_on, "current": current, "effects": effects, "problems": errors, "playlist": playlist,
+            "storable": storable, "stored_copy": movie_uid(current) if storable else None,
+            "removable": unstore_blocked() is None,         # effects kept on the lights can be deleted from here
             "version": SCENE.get("version", ""),
             "playingRevision": playing_revision(current),
             "transition": STREAMER.transition, "transitions": [t for t in TRANSITIONS if t in ("fade", "random") or t in QUEUES],
@@ -2686,7 +3285,9 @@ def get_state(redraw_only=False):
             "map": here,                                  # which map that is: a page drawing designs again stops if it changes
             "brightness": brightness, "speed": round(STREAMER.speed * 100),
             "can_speed": current in library_ids,          # speed only applies to designs this program streams
-            "favorites": [f for f in recall().get("favorites", []) if isinstance(f, str)]}
+            "favorites": [f for f in recall().get("favorites", []) if isinstance(f, str)],
+            "color": chosen_color(),                      # the color the Remote's Color tab shows on the lights
+            "paused": paused()}
 
 
 BORROWED = {}           # what the tree was doing before a tool (strand ends, the studio's preview) took it over
@@ -2910,6 +3511,14 @@ def clockwork():
             return
         try:
             studio_watch()
+            if paused():
+                if time.strftime("%Y-%m-%d %H:%M") != fired:
+                    fired = time.strftime("%Y-%m-%d %H:%M")
+                    today = time.localtime().tm_wday
+                    for entry in saved_schedule():
+                        if entry["time"] == fired[-5:] and today in entry["days"] and not entry["paused"]:
+                            note("A timer at %s was skipped: LED Studio is paused" % entry["time"])
+                continue
             memory = recall()
             if memory.get("sleep_at") and time.time() >= memory["sleep_at"]:
                 try:
@@ -3133,6 +3742,14 @@ def follow(c):
     return True
 
 
+SIGNAL_EVERY = 60          # seconds between two questions about a Twinkly's WiFi signal
+
+
+def signal_word(rssi):
+    """The WiFi signal in a word, as phones show it in bars."""
+    return "strong" if rssi >= -55 else "good" if rssi >= -67 else "weak" if rssi >= -75 else "very weak"
+
+
 HEALTH_EVERY = number(os.environ.get("LED_STUDIO_HEALTH_EVERY"), 15, 1, 600)      # seconds between looks at the devices (shorter for tests)
 
 
@@ -3169,6 +3786,8 @@ def health():
         if not SCENE.get("alive", True):  # noqa: F821
             return
         turn += 1
+        if paused():
+            continue                                # the lights are their own apps' while paused
         try:
             for c in list(CONTROLLERS):
                 if getattr(c, "gen1", False) and c._flashing():
@@ -3228,6 +3847,14 @@ def health():
                         c.check()
                 except ControllerError:
                     pass
+                # Its WiFi signal, now and then: shown in LED Studio beside the device, and noted in the log.
+                # (Every few turns, from the fourth on: never in the same breath as bringing a device back.)
+                if (c.kind == "twinkly" and not c.down and not getattr(c, "gen1", False) and not c.rssi_unknown
+                        and turn % max(1, round(SIGNAL_EVERY / HEALTH_EVERY)) == 0):
+                    try:
+                        c.read_signal()
+                    except ControllerError:
+                        c.rssi_unknown = not c.down     # it answered, but refused: an older firmware
         except Exception as e:                   # never let one bad moment stop the checking
             note("The check on the devices hit an error:" + chr(10) + traceback.format_exc())
 
@@ -3342,7 +3969,7 @@ def backup_snapshot(folder):
     # explicitly so a damaged ZIP with a missing movie is never mistaken for it.
     for name in list(files):
         stem = name[:-5]
-        if not name.startswith("library/") or not name.endswith(".json") or stem + ".js" not in files:
+        if not name.startswith("library/") or not name.endswith(".json"):
             continue
         try:
             with open(files[name], encoding="utf-8") as f:
@@ -3350,6 +3977,12 @@ def backup_snapshot(folder):
         except ValueError:
             continue
         if not isinstance(meta, dict):
+            continue
+        if "raw" in meta:
+            # LED Studio's own frames stay out of a backup (they can be as large as the design): say none are kept.
+            meta.pop("raw")
+            files[name] = json.dumps(meta).encode()
+        if stem + ".js" not in files:
             continue
         if meta.get("sourceOnly") is True:
             # A restore over a newer recording leaves those old bytes unused.
@@ -3457,6 +4090,7 @@ def restore_backup(raw, warnings=None):
                 meta["members"] = []
             if "members" not in meta:
                 bind_legacy(meta, marks, here)
+            meta.pop("raw", None)                   # (frames kept here belong to the design being replaced)
             files.append(("library/" + uid + ".json", json.dumps(meta).encode()))
         playing, scenes, seconds = STREAMER.current, STREAMER.playlist, STREAMER.seconds
         staged = []
@@ -3485,6 +4119,11 @@ def restore_backup(raw, warnings=None):
             for uid in metadata:
                 REDRAW["held"].pop(uid, None)
                 REDRAW["failed"].pop(uid, None)
+                RESPLIT["failed"].pop(uid, None)
+                try:
+                    os.remove(studio_frames_path(uid))
+                except OSError:
+                    pass
         STREAMER.stop()
         with STEPPING["lock"]:
             if STEPPING["ip"]:
@@ -3564,6 +4203,228 @@ def play(uid, library=None, current=None):
         return playback_result(errors + lead_errors, current)
 
 
+def play_color(color, current=None):
+    """Every light of the scene in one color (#rrggbb). Choosing it again with another color fades over to that."""
+    with ACTION:
+        if current and not current():
+            return []
+        if not SCENE.get("alive", True):  # noqa: F821
+            return ["Choose a scene again."]
+        pl = saved_playlist()
+        pl["on"] = False                        # like choosing a single design, it ends the playlist
+        remember(color=color.lower())
+        return playback_result(STREAMER.play(COLOR_ID, save={"library": COLOR_ID, "playlist": pl}), current)
+
+
+# ---------- keeping an LED Studio effect on the Twinkly controllers themselves ----------
+# A stored copy plays from the controller's own memory, without this server. The controllers only offer to delete
+# every stored effect at once (the Twinkly app's too), so this program adds effects and never deletes any.
+STORE_LOCK = threading.Lock()
+MOVIE_OVERHEAD = 8          # frames a controller uses beyond the movie's own (a 400-light Gen 2 used 5 for 8 frames)
+MOVIE_MARK = "4C454453"     # how the id of every copy LED Studio stores begins
+MOVIE_MARKS = {}            # uid -> ((size, mtime) of its frames, the stored copy's id), so the Remote's polls stay cheap
+
+
+def movie_uid(uid):
+    """The id a stored copy of an effect has on every controller of the scene: from the effect's frames and
+    settings, so an effect drawn again is never taken for the older copy already on the lights."""
+    try:
+        about = os.stat(os.path.join(LIBRARY, uid + ".bin"))
+        key = (about.st_size, about.st_mtime_ns)
+        known = MOVIE_MARKS.get(uid)
+        if known and known[0] == key:
+            return known[1]
+        mark = hashlib.sha256()
+        with open(os.path.join(LIBRARY, uid + ".json"), "rb") as f:
+            mark.update(f.read())
+        with open(os.path.join(LIBRARY, uid + ".bin"), "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                mark.update(chunk)
+    except OSError:
+        return None
+    # Begins with "LEDS" in hex, so a copy of an older version is still known as LED Studio's on the controller.
+    # "v2": copies stored before the controller's own rate was respected (some played wrong) count as older.
+    made = MOVIE_MARK + str(uuid.uuid5(uuid.NAMESPACE_URL, "led-studio:v2:%s:%s" % (uid.upper(), mark.hexdigest()))).upper()[8:]
+    MOVIE_MARKS[uid] = (key, made)
+    return made
+
+
+def share_preview(uid, movie):
+    """The picture of an LED Studio effect, also under the id of its copy on the lights, so the Remote shows the
+    stored copy with it. (The controllers keep no pictures; the Twinkly app's come from Twinkly's own cloud.)"""
+    try:
+        with open(os.path.join(PREVIEWS, uid.upper() + ".json"), "rb") as f:
+            picture = f.read()
+        install_design([(os.path.join(PREVIEWS, movie.upper() + ".json"), picture)])
+    except OSError as e:
+        note("The picture of %s could not be kept for its copy on the lights (%s)" % (uid, e.__class__.__name__), detail=True)
+
+
+def store_blocked():
+    """Why the effects of this scene cannot be kept on its lights, or None if they can."""
+    if not CONTROLLERS:
+        return "The lights have not been set up yet."
+    if any(c.kind != "twinkly" for c in CONTROLLERS):
+        return "Only Twinkly lights can keep effects of their own."
+    if any(getattr(c, "gen1", False) for c in CONTROLLERS):
+        return "Gen 1 Twinkly controllers cannot keep effects of their own."
+    if native_blocked():
+        return "Effects kept on the lights cannot keep excluded LEDs dark. Restore the excluded LEDs first."
+    return None
+
+
+def movie_frames(design, most=60):
+    """A design as a Twinkly movie needs it: a whole number of frames a second, at most `most` (what the
+    controllers play from memory). Returns (fps, frames, the frames of each controller). A design at another
+    rate is sampled again, blending neighbouring frames."""
+    fps = design["fps"]
+    whole = int(max(1, min(most, 60, round(fps))))
+    blocks = []
+    if abs(fps - whole) < 0.01:
+        count = design["frames"]
+        for ci, size in enumerate(FRAME_SIZES):
+            base = design["starts"][ci]
+            blocks.append(design["data"][base:base + size * count])
+    else:
+        count = max(1, int(round(design["frames"] * whole / fps)))
+        for ci in range(len(FRAME_SIZES)):
+            blocks.append(b"".join(Streamer.block(design, ci, f * fps / whole) for f in range(count)))
+    return whole, count, blocks
+
+
+@contextmanager
+def feed_held():
+    """With ACTION held: the feed stops while effects are written to or deleted from the controllers' memory, and
+    whatever it was playing (a design, or a playlist) carries on afterwards."""
+    with ACTION:
+        was = (STREAMER.current, STREAMER.playlist, STREAMER.seconds) if STREAMER.feeding() else None
+        if was:
+            STREAMER.stop(keep=True)
+        try:
+            yield
+        finally:
+            if was and was[0]:
+                problems = STREAMER.play(*was)
+                if problems:
+                    note("Could not carry on playing after writing to the lights: %s" % "; ".join(problems))
+
+
+def unstore_blocked():
+    """Why effects cannot be deleted from these lights, or None. (Excluded LEDs do not matter for deleting.)"""
+    if not CONTROLLERS or any(c.kind != "twinkly" or getattr(c, "gen1", False) for c in CONTROLLERS):
+        return "Effects can only be deleted from Twinkly Gen 2 lights."
+    return None
+
+
+def remove_from_lights(which):
+    """Deletes an effect kept on the controllers themselves: the stored copy of an LED Studio effect (its library
+    id), or an effect stored there by the Twinkly app (its own id). Returns the problems met."""
+    with STORE_LOCK:
+        problem = unstore_blocked()
+        if problem:
+            return [problem]
+        movie = movie_uid(which) if os.path.exists(os.path.join(LIBRARY, which + ".bin")) else which.upper()
+        if not movie:
+            return ["That effect is not on the lights."]
+        with feed_held():
+            found, errors = on_all(lambda c: c.delete_movie(movie))
+        if not errors and not any(found.values()):
+            return ["That effect is not on the lights."]
+        note("Deleted %s from %s%s" % (movie, ", ".join(c.name for c, gone in found.items() if gone) or "none",
+                                       "; problems: " + "; ".join(errors) if errors else ""))
+        return errors
+
+
+def stored_effects(body):
+    """What one controller of the scene keeps in its own memory, for LED Studio's Devices page: every effect with
+    its length and the room it takes, which ones are copies of LED Studio effects (and whether of the version in
+    the library now), and which one it is playing."""
+    with ACTION:
+        c = device_to_edit(body)
+    if c.kind != "twinkly" or getattr(c, "gen1", False):
+        raise StudioError("Only Twinkly Gen 2 controllers keep effects of their own.")
+    listed = c.call("GET", "movies")
+    mode = c.call("GET", "led/mode")
+    playing = str(mode.get("unique_id") or "").upper() if mode.get("mode") == "movie" else ""
+    ours = {}
+    for design in library_designs(include_stale=True):
+        made = movie_uid(design["id"])
+        if made:
+            ours[made] = design.get("name") or "LED Studio"
+    rows = []
+    for m in listed.get("movies") or []:
+        unique = str(m.get("unique_id") or "").upper()
+        frames, fps = int(m.get("frames_number") or 0), int(m.get("fps") or 0)
+        rows.append({"uniqueId": unique, "name": str(m.get("name") or "Unnamed"), "frames": frames, "fps": fps,
+                     "seconds": round(frames / fps, 1) if fps else None, "playing": unique == playing,
+                     "studio": ("current" if unique in ours else "older") if unique.startswith(MOVIE_MARK) else None,
+                     "design": ours.get(unique)})
+    return {"target": member_key(c), "movies": rows, "free": listed.get("available_frames"),
+            "capacity": listed.get("max_capacity"), "most": listed.get("max")}
+
+
+def delete_stored(body):
+    """Deletes one effect from one controller's memory (LED Studio's Devices page). Returns the list afterwards."""
+    unique = body.get("uniqueId")
+    if not isinstance(unique, str) or not DESIGN_ID.match(unique):
+        raise StudioError("Choose the effect again.")
+    with ACTION:
+        c = device_to_edit(body)
+    if c.kind != "twinkly" or getattr(c, "gen1", False):
+        raise StudioError("Only Twinkly Gen 2 controllers keep effects of their own.")
+    with STORE_LOCK, feed_held():
+        gone = c.delete_movie(unique)
+    note("%s: deleted the stored effect %s from LED Studio's Devices page%s" % (c.name, unique, "" if gone else " (it was not there)"))
+    return stored_effects(body)
+
+
+def store_on_lights(uid):
+    """Puts a copy of an LED Studio effect on every controller of the scene. Returns the problems met (none if it
+    is there now, also when it already was)."""
+    with STORE_LOCK:
+        problem = store_blocked()
+        if problem:
+            return [problem]
+        if not os.path.exists(os.path.join(LIBRARY, uid + ".bin")):
+            return ["Only LED Studio effects can be stored on the lights."]
+        try:
+            design = Streamer.load(uid)
+        except (OSError, ValueError) as e:
+            return ["This effect cannot be stored: %s" % e]
+        movie, name = movie_uid(uid), design_name(uid) or "LED Studio"
+        if movie is None:
+            return ["This effect cannot be stored: its files could not be read."]
+        rooms, errors = on_all(lambda c: c.movie_room())
+        if errors:
+            return errors
+        rates, errors = on_all(lambda c: c.movie_rate())
+        if errors:
+            return errors
+        fps, count, blocks = movie_frames(design, min(rates.values()))
+        todo = []
+        for ci, c in enumerate(CONTROLLERS):
+            movies, free, most = rooms[c]
+            if any(str(m.get("unique_id", "")).upper() == movie for m in movies):
+                continue
+            if most is not None and len(movies) >= most:
+                return ["%s already keeps %d effects, the most it can. Delete some in the Twinkly app first." % (c.name, most)]
+            if count + MOVIE_OVERHEAD > free:
+                return ["This effect needs room for %d frames (%d s at %d frames a second), but %s has room for %d (%d s). "
+                        "Delete effects in the Twinkly app, or make this one shorter." % (count, round(count / fps), fps, c.name, max(0, free - MOVIE_OVERHEAD), max(0, free - MOVIE_OVERHEAD) // fps)]
+            todo.append(c)
+        if not todo:
+            return []
+        began = time.monotonic()
+        with feed_held():
+            _, errors = on_all(lambda c: c.store_movie(name, movie, blocks[CONTROLLERS.index(c)], count, fps), todo)
+        if len(errors) < len(todo):
+            share_preview(uid, movie)
+        note("Stored \"%s\" on %s: %d frames at %d a second, in %d ms%s" % (
+            name, ", ".join(c.name for c in todo), count, fps, (time.monotonic() - began) * 1000,
+            "; problems: " + "; ".join(errors) if errors else ""))
+        return errors
+
+
 def power(turn_on, current=None):
     pl = playlist_to_resume() if turn_on else None
     with ACTION:
@@ -3574,7 +4435,7 @@ def power(turn_on, current=None):
         last = recall().get("library")
         if turn_on and pl["on"]:
             return _set_playlist(pl["ids"], pl["seconds"], True, pl["list"], current=current)
-        if turn_on and last and os.path.exists(os.path.join(LIBRARY, last + ".bin")):
+        if turn_on and last and (last == COLOR_ID or os.path.exists(os.path.join(LIBRARY, last + ".bin"))):
             return playback_result(STREAMER.play(last, save={"library": last}), current)
         if turn_on and native_blocked():
             return ["Choose an LED Studio effect to turn on the lights with excluded LEDs kept dark."]
@@ -3615,6 +4476,12 @@ def split_frames(raw):
     frames, blocks, offset, view = len(raw) // size, [], 0, memoryview(raw)
     for c in CONTROLLERS:
         per = c.leds * c.bytes_per_led
+        mix = device_mixer(c)
+        if mix:                                      # its white LED and color balance, already corrected
+            blocks.append(b"".join(mixed_frames(view[(f * total + offset) * 4:(f * total + offset + c.leds) * 4], mix)
+                                   for f in range(frames)))
+            offset += c.leds
+            continue
         block = bytearray(frames * per)
         for f in range(frames):
             start = (f * total + offset) * 4
@@ -3637,6 +4504,8 @@ def split_frames(raw):
 def studio_preview(raw, fps, expected=None, room=None, *, session="", update=False):
     """Shows a design from the studio on the tree by streaming it. Nothing is stored on the controllers."""
     check_map(expected)
+    if paused():
+        raise StudioError(PAUSED_TEXT)
     if not CONTROLLERS:
         raise StudioError("The lights have not been set up yet.")
     setup = CONTROLLERS
@@ -3761,13 +4630,176 @@ def design_id(name):
     return "%s-%s-%s-%s-%s" % (h[:8], h[8:12], h[12:16], h[16:20], h[20:32])
 
 
+# ---------- drawing designs again for a new calibration, here on the server ----------
+# Each design keeps the frames LED Studio drew for it: the colors as the eye should see them, before split_frames
+# turned them into each device's own bytes. They are packed small (zlib) in <id>.raw beside its .bin. The white LED
+# and color balance (white_settings) change only how those colors become bytes, not the colors, so after a change of
+# calibration the server makes the new bytes itself, in the background, one design at a time: LED Studio and the
+# phones need not draw every design again. A design whose map, devices or frame rate changed still needs LED Studio,
+# and so does one saved before frames were kept, or whose kept frames cannot be read.
+
+RESPLIT = {"lock": threading.Lock(), "thread": None, "again": False,
+           "failed": {}}          # design -> the map mark its kept frames could not be used for
+RESPLIT_BY = "server"             # how the server signs its claim on a design (redraw_claim), so pages leave it alone
+STUDIO_FRAMES_LEVEL = 6           # zlib level: Studio frames are mostly runs of the same few colors
+
+
+def studio_frames_path(uid):
+    return os.path.join(LIBRARY, uid + ".raw")
+
+
+def pack_studio_frames(raw):
+    """LED Studio's frames (red, green, blue, white per light, as the eye should see them), packed to keep."""
+    return zlib.compress(raw, STUDIO_FRAMES_LEVEL)
+
+
+def unpack_studio_frames(meta):
+    """The kept frames of a design, checked against what its description says was kept. ValueError if unusable."""
+    kept = meta.get("raw")
+    if not isinstance(kept, dict) or type(kept.get("size")) is not int:
+        raise ValueError("no frames kept")
+    with open(studio_frames_path(meta["id"]), "rb") as f:
+        packed = f.read(MAX_FRAMES + 1)
+    if len(packed) != kept["size"] or hashlib.sha1(packed).hexdigest()[:16] != kept.get("sum"):
+        raise ValueError("the kept frames belong to another version")
+    unpack = zlib.decompressobj()
+    raw = unpack.decompress(packed, MAX_FRAMES + 1)
+    if not unpack.eof or unpack.unconsumed_tail or len(raw) > MAX_FRAMES:
+        raise ValueError("the kept frames are damaged")
+    return raw
+
+
+def server_redraws(meta, here, shape, rate):
+    """True for a design that is out of date only because the calibration changed, and whose kept frames were drawn
+    for the shape the lights have now: the server draws it again by itself (redraw_for_calibration). Pages treat it
+    as up to date. Cheap enough for every status poll; the kept frames themselves are checked when they are used."""
+    kept = meta.get("raw")
+    if (not here or not shape or not isinstance(kept, dict) or kept.get("shape") != shape
+            or (meta.get("map") == here and not meta.get("_needsFrames"))
+            or RESPLIT["failed"].get(meta.get("id")) == here):
+        return False
+    try:
+        if os.path.getsize(studio_frames_path(meta["id"])) != kept.get("size"):
+            return False
+    except (OSError, KeyError, TypeError):
+        return False
+    rest = dict(meta, map=here)                  # anything else out of date (an older renderer, say) needs LED Studio
+    rest.pop("_needsFrames", None)
+    return not needs_redraw(rest, here, rate)
+
+
+def redraw_first():
+    """The designs worth drawing again before the others: favorites, and those in a playlist or a timer."""
+    memory = recall()
+    first = {i for i in memory.get("favorites", []) if isinstance(i, str)}
+    playlist = memory.get("playlist")
+    if isinstance(playlist, dict) and isinstance(playlist.get("ids"), list):
+        first.update(i for i in playlist["ids"] if isinstance(i, str))
+    first.update(e["what"].upper() for e in saved_schedule(memory.get("schedule", [])) if DESIGN_ID.fullmatch(e["what"]))
+    try:
+        for p in SCENE["playlists"]():                  # noqa: F821  every named playlist, whatever it follows
+            first.update(i for i in p.get("ids") or [] if isinstance(i, str))
+    except Exception:       # (a damaged playlists file only changes the order designs are drawn in)
+        pass
+    return first
+
+
+def redraw_for_calibration(uid, here, shape):
+    """Makes a design's bytes again from its kept frames, for the calibration of map mark here. The new bytes are
+    put in place whole, as save_design does, and a design that is playing goes on with them at once. False if it
+    was not done (another page has it, it changed meanwhile, or its kept frames could not be used)."""
+    generation = design_generation(uid)
+    if not redraw_claim({"id": uid, "by": RESPLIT_BY, "generation": generation})["ok"]:
+        return False
+    try:
+        try:
+            with open(os.path.join(LIBRARY, uid + ".json"), encoding="utf-8") as f:
+                meta = json.load(f)
+            if meta.get("id") != uid or meta["raw"].get("shape") != shape:
+                raise ValueError("drawn for another shape")
+            # (split outside the locks: playback and other pages carry on meanwhile)
+            blocks, frames = split_frames(unpack_studio_frames(meta))
+            if frames != int(meta["frames"]):
+                raise ValueError("the kept frames are another length")
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, zlib.error, StudioError) as err:
+            with MEMORY_LOCK:
+                RESPLIT["failed"][uid] = here
+            note("Design %s will be drawn again by LED Studio: %s" % (uid, err), detail=True)
+            return False
+        with DESIGN_LOCK, ACTION:
+            held = REDRAW["held"].get(uid)
+            # The calibration, the map and the design must still be the ones the bytes were made for.
+            if (map_mark() != here or design_generation(uid) != generation or not SCENE.get("alive", True)  # noqa: F821
+                    or not held or held[0] != RESPLIT_BY):
+                return False
+            meta.update(map=here, members=[member_key(c) for c in CONTROLLERS])
+            install_design([(os.path.join(LIBRARY, uid + ".bin"), b"".join(blocks)),
+                            (os.path.join(LIBRARY, uid + ".json"), json.dumps(meta).encode())])
+            REDRAW["failed"].pop(uid, None)
+            STREAMER.refresh_frames(uid)            # (the feed swaps the whole design at once, never half of it)
+        return True
+    finally:
+        with MEMORY_LOCK:
+            held = REDRAW["held"].get(uid)
+            if held and held[0] == RESPLIT_BY:
+                REDRAW["held"].pop(uid, None)
+
+
+def redraw_all_for_calibration():
+    """One pass over the library: the playing design first, then favorites and designs in playlists or timers, then
+    the rest. Stops when the calibration or map changes again (the next pass takes over). Returns how many were done."""
+    here, shape, rate = map_mark(), shape_mark(), render_fps()
+    if not here or not CONTROLLERS:
+        return 0
+    todo = [m for m in library_designs(include_stale=True) if server_redraws(m, here, shape, rate)]
+    if not todo:
+        return 0
+    first, playing = redraw_first(), STREAMER.current
+    todo.sort(key=lambda m: (m["id"] != playing, m["id"] not in first))
+    done = 0
+    for meta in todo:
+        if not SCENE.get("alive", True) or map_mark() != here:      # noqa: F821
+            break
+        done += redraw_for_calibration(meta["id"], here, shape)
+        time.sleep(0.01)                            # (a breath for the feed between designs, on a small computer)
+    if done:
+        note("Drew %d design%s again for the new calibration" % (done, "" if done == 1 else "s"))
+    return done
+
+
+def redraw_soon():
+    """Starts redraw_all_for_calibration in the background, or has the one running make another pass after it."""
+    with RESPLIT["lock"]:
+        if RESPLIT["thread"] is not None:
+            RESPLIT["again"] = True
+            return
+        RESPLIT["again"] = False
+        RESPLIT["thread"] = threading.Thread(target=_redraw_run, daemon=True)
+        RESPLIT["thread"].start()
+
+
+def _redraw_run():
+    while True:
+        try:
+            redraw_all_for_calibration()
+        except Exception as err:            # (never leave the work marked as running)
+            note("Could not draw the designs again for the new calibration (%s)" % err.__class__.__name__)
+        with RESPLIT["lock"]:
+            if not RESPLIT["again"] or not SCENE.get("alive", True):        # noqa: F821
+                RESPLIT["thread"] = None
+                return
+            RESPLIT["again"] = False
+
+
 def studio_publish_status():
     """For every effect saved in LED Studio: is it on this scene's mobile view, and made from the script as it is now?
     LED Studio uses this to put effects on the mobile view by itself. 'ok', 'changed' (the script has been edited
-    since) or 'missing'."""
+    since) or 'missing'. A design out of date only for a new calibration is 'ok': the server draws it again itself
+    (redraw_for_calibration). "playing" and "first" (a favorite, or in a playlist or timer) say what to draw first."""
     out, fits = [], {m["id"]: m for m in library_designs(include_stale=True)}
     here, everywhere, included = map_mark(), None, in_room()
-    rate, whole_rate = render_fps(), None
+    rate, whole_rate, shape = render_fps(), None, shape_mark()
+    by_server = {uid for uid, m in fits.items() if server_redraws(m, here, shape, rate)}
     for file in sorted(os.listdir(MY_EFFECTS)) if os.path.isdir(MY_EFFECTS) else []:
         if not file.endswith(".js") or not EFFECT_NAME.match(file[:-3]):
             continue
@@ -3785,7 +4817,7 @@ def studio_publish_status():
                     script = b.read()
                     state = "ok" if script_bytes(a.read()) == script_bytes(script) else "changed"
                 edited = state == "changed"             # the effect itself has been changed since this was drawn (not only the map)
-                if fits[uid].get("_needsFrames"):
+                if fits[uid].get("_needsFrames") and uid not in by_server:
                     state = "changed"
                 # Rebuild frames from an older renderer without treating the script as edited.
                 # The worker then keeps choices made on the phone, even on older designs.
@@ -3800,7 +4832,7 @@ def studio_publish_status():
                         everywhere = scene_mark() if everywhere is None else everywhere
                         if fits[uid].get("scene") != everywhere:
                             state = "changed"
-                    if fits[uid].get("map") != here or needs_redraw(fits[uid], here, rate):
+                    if (fits[uid].get("map") != here or needs_redraw(fits[uid], here, rate)) and uid not in by_server:
                         state = "changed"
             except OSError:
                 state = "changed"
@@ -3817,15 +4849,20 @@ def studio_publish_status():
     # "Save as new" on the phone makes a library copy with its own id and
     # settings, without installing a script in Studio's gallery.
     for uid, meta in fits.items():
-        if (not needs_redraw(meta, here, rate) or not mobile_copy(meta) or
+        if (not needs_redraw(meta, here, rate) or uid in by_server or not mobile_copy(meta) or
                 not os.path.isfile(os.path.join(LIBRARY, uid + ".js"))):
             continue
         out.append({"id": uid, "name": meta["name"], "mobile": True, "state": "changed",
                     "fps": meta.get("fps", 12), "liveSeconds": loop_seconds(meta, rate),
                     "generation": design_generation(uid), "settings": design_settings(uid)})
+    first = redraw_first() if any(entry["state"] != "ok" for entry in out) else ()
     for entry in out:
         if entry["id"] == STREAMER.current:
             entry["playing"] = True
+        if entry["id"] in first:
+            entry["first"] = True
+    if by_server:
+        redraw_soon()
     return out
 
 
@@ -3849,7 +4886,8 @@ def studio_remove_design(name):
     with DESIGN_LOCK, ACTION:
         REDRAW["held"].pop(uid, None)
         REDRAW["failed"].pop(uid, None)
-        for path in [os.path.join(LIBRARY, uid + ext) for ext in (".json", ".bin", ".js", ".settings")] + [os.path.join(PREVIEWS, uid + ".json")]:
+        RESPLIT["failed"].pop(uid, None)
+        for path in [os.path.join(LIBRARY, uid + ext) for ext in (".json", ".bin", ".js", ".settings", ".raw")] + [os.path.join(PREVIEWS, uid + ".json")]:
             try:
                 os.remove(path)
             except FileNotFoundError:
@@ -3867,7 +4905,8 @@ def studio_send_design(raw, name, fps, expected=None):
         raise StudioError("The lights have not been set up yet.")
     blocks, frames = split_frames(raw)
     uid = design_id(name)
-    problem = save_design(uid, {"name": [name], "fps": [repr(float(fps))], "frames": [str(frames)]}, b"".join(blocks), expected)
+    problem = save_design(uid, {"name": [name], "fps": [repr(float(fps))], "frames": [str(frames)]}, b"".join(blocks), expected,
+                          studio=pack_studio_frames(raw))
     if problem:
         raise StudioError(problem)
     return {"id": uid, "name": name, "frames": frames}
@@ -3923,7 +4962,7 @@ def publish_bundle(data, expected, room, studio, redraw_by=None, copy_only=False
               (os.path.join(LIBRARY, uid + ".js"), script),
               (os.path.join(LIBRARY, uid + ".settings"), settings)]
     problem = save_design(uid, query, b"".join(blocks), expected, assets, room, redraw_by,
-                          outline=needs_render_mark(script), sync=info.get("sync"))
+                          outline=needs_render_mark(script), sync=info.get("sync"), studio=pack_studio_frames(raw))
     if problem:
         raise StudioError(problem)
     return {"id": uid, "frames": frames}
@@ -4225,6 +5264,8 @@ def map_start(controllers, steps, level, kind, asked=None, lead=None, owner="", 
     """Takes the lights and starts showing `steps` on them: the code ("flash"), or how far the mapping has got
     ("show"). A flash waits for nothing but another flash; a showing gives way to either, and what was playing
     before the first of them is remembered through all of them, to carry on with when the last is over."""
+    if paused():
+        raise StudioError(PAUSED_TEXT)
     def called_off():
         stopped, session, when = MAPPING.get("stopped", (None, None, 0))
         return asked is not None and controllers == stopped and session == owner and when >= asked
@@ -4907,6 +5948,8 @@ def stop_locator():
 
 def start_locator(c, owner, block):
     global LOCATOR
+    if paused():
+        raise StudioError(PAUSED_TEXT)
     with MAPPING["lock"]:
         if MAPPING.get("starting") or (MAPPING["thread"] and MAPPING["thread"].is_alive()):
             raise StudioError("Finish camera mapping before selecting LEDs.")
@@ -6085,6 +7128,10 @@ def setup_save(body, register=None):
             item["binding"] = member_binding(known) if known else secrets.token_hex(16)
             if known and getattr(known, "playback_fps", None):
                 item["playbackFps"] = known.playback_fps
+            if known and getattr(known, "white", None) and item["bytes"] == 4:
+                item["white"] = known.white
+            if known and getattr(known, "balance", None):
+                item["balance"] = known.balance
             key = member_key(make_controller(item))
             device.update(member=key, offset=offset, profile="RGBW" if item["bytes"] == 4 else "RGB")
             offset += item["leds"]
@@ -6293,10 +7340,14 @@ def setup_status():
 def apply_action(path, body, current=None):
     """Does what one request from the mobile view asks. Returns the problems it met (usually none), or None if
     the request makes no sense. Timers use it too, and server.py calls it to repeat an action on synced scenes."""
+    if paused() and path not in ("/api/hide", "/api/favorite"):
+        return [PAUSED_TEXT]
     if path == "/api/play" and isinstance(body.get("id"), str) and DESIGN_ID.match(body["id"]):
         if "library" in body and not isinstance(body["library"], bool):
             return None
         return play(body["id"], body.get("library"), current)
+    if path == "/api/color" and isinstance(body.get("color"), str) and COLOR.match(body["color"]):
+        return play_color(body["color"], current)
     if path == "/api/power" and isinstance(body.get("on"), bool):
         return power(body["on"], current)
     if path == "/api/brightness" and isinstance(body.get("value"), (int, float)) and 1 <= body["value"] <= 100:
@@ -6324,6 +7375,10 @@ def apply_action(path, body, current=None):
         return set_hidden(body["id"], body["on"])
     if path == "/api/favorite" and isinstance(body.get("id"), str) and DESIGN_ID.match(body["id"]) and isinstance(body.get("on"), bool):
         return set_favorite(body["id"], body["on"])
+    if path == "/api/store" and isinstance(body.get("id"), str) and DESIGN_ID.match(body["id"]):
+        return store_on_lights(body["id"])
+    if path == "/api/unstore" and isinstance(body.get("id"), str) and DESIGN_ID.match(body["id"]):
+        return remove_from_lights(body["id"])
     return None
 
 
@@ -6540,6 +7595,14 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(body, dict):
                     raise StudioError("Bad request.")
                 self._send(200, rename_device(body))
+            elif sub in ("api/device/effects", "api/device/effects/delete"):
+                try:
+                    body = json.loads((self._upload(4000) or b"").decode("utf-8"))
+                except (ValueError, UnicodeDecodeError):
+                    body = None
+                if not isinstance(body, dict):
+                    raise StudioError("Bad request.")
+                self._send(200, stored_effects(body) if sub == "api/device/effects" else delete_stored(body))
             elif sub == "api/device/spacing":
                 try:
                     body = json.loads((self._upload(4000) or b"").decode("utf-8"))
@@ -6824,7 +7887,7 @@ def resume():
     if not setup or memory.get("playing") is False:
         return
     last, pl = memory.get("library"), saved_playlist()
-    if not pl["on"] and (not last or not os.path.exists(os.path.join(LIBRARY, last + ".bin"))):
+    if not pl["on"] and (not last or (last != COLOR_ID and not os.path.exists(os.path.join(LIBRARY, last + ".bin")))):
         return
     time.sleep(3)
     try:
@@ -6951,7 +8014,7 @@ def move_design(was, now):
     """A design on the mobile view goes on under another name. Its id comes from its name, so its files are moved
     to the new id and everything that points at the old id is pointed at the new one."""
     old, new = design_id(was), design_id(now)
-    kinds = [(LIBRARY, ext) for ext in (".bin", ".json", ".js", ".settings")] + [(PREVIEWS, ".json")]
+    kinds = [(LIBRARY, ext) for ext in (".bin", ".json", ".js", ".settings", ".raw")] + [(PREVIEWS, ".json")]
     moving = os.path.exists(os.path.join(LIBRARY, old + ".bin"))
     if os.path.exists(os.path.join(LIBRARY, new + ".bin")):
         if moving:
@@ -6994,12 +8057,28 @@ def move_design(was, now):
         remember_background(**changes)
 
 
+def set_paused(on):
+    """server.py has just paused LED Studio, or resumed it. Pausing ends the feed but remembers what played, so
+    resuming carries on with it, unless the lights were switched off in their own app in the meantime (resume())."""
+    if on:
+        with ACTION:
+            playing = STREAMER.feeding()
+            STREAMER.stop(keep=True)                    # keep=True: still what to carry on with
+            stop_locator()
+        note("Paused%s: the lights are left to their own apps" % (" while playing" if playing else ""))
+    else:
+        note("Resumed")
+        if CONTROLLERS and SCENE.get("alive", True):  # noqa: F821
+            threading.Thread(target=resume, daemon=True).start()
+
+
 def start():
     """Called by server.py once this scene's engine is loaded."""
     global CLOCK_THREAD
     tidy_renamed()
     tidy_deleted()
     adopt_marks()
+    redraw_soon()                                   # (a calibration changed just before the server last stopped)
     startup_devices = CONTROLLERS
 
     def recover(c):
@@ -7012,6 +8091,8 @@ def start():
                 c.put_back_after_a_crash()
 
     def carry_on():
+        if paused():
+            return                                      # resuming later carries on (set_paused)
         going = bool(recall().get("playing"))           # a design was left playing: it carries on in a moment
         for c in startup_devices:
             if c.kind == "hue" or (c.kind == "govee" and not going):
@@ -7070,7 +8151,7 @@ def stop():
 # for every frame or every time a page asks how things are, which would bury everything else.
 TRACE = logbook.tracer(lambda text, detail, where: note(text, detail, where), expected=(ControllerError, StudioError))
 logbook.trace_all(globals(), (
-    "apply_action", "play", "power", "set_brightness", "set_speed", "set_playlist", "set_transition", "set_sleep", "set_schedule", "run_scheduled",
+    "apply_action", "play", "play_color", "power", "set_brightness", "set_speed", "set_playlist", "set_transition", "set_sleep", "set_schedule", "run_scheduled",
     "find_ends", "set_hidden", "set_favorite", "borrow_tree", "return_tree", "save_design", "make_backup", "restore_backup",
     "studio_preview", "studio_stop", "studio_send_design", "studio_remove_design", "studio_save_layout", "store_preview",
     "setup_find", "setup_read", "setup_describe", "setup_hue_find", "setup_hue_pair", "setup_hue_areas", "setup_hue_read", "setup_govee_find",

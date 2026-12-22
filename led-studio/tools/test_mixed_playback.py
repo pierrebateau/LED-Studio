@@ -366,6 +366,21 @@ class MixedPlayback(unittest.TestCase):
             self.assertAlmostEqual(rows[-1][1][0], rows[-1][0] * 120, delta=1.2)
         self.assertFalse(self.stream.redrawn)
 
+    def test_another_color_fades_over_although_it_has_the_same_id(self):
+        def color(blue):                                # (one light per device here: three bytes each)
+            return dict(id=self.e.COLOR_ID, fps=12.0, liveFps=20, frames=1, data=bytes([0, 0, blue]) * len(self.lights),
+                        starts=[3 * i for i in range(len(self.lights))])
+        self.stream.FADE = .4
+        red, blue = color(0), color(255)
+
+        def change(index, count):
+            if index == 0 and count == 3:
+                self.stream.request = blue
+        output = self.play(red, 1.2, change)
+        for rows in output:
+            self.assertEqual(rows[0][1][2], 0)
+            self.assertEqual(rows[-1][1][2], 255)
+
     def test_redraw_during_fade_replaces_only_the_incoming_design(self):
         design, incoming = self.design(), self.design(12, "abcdef02", blue=100)
         fresh = self.design(20, "abcdef02", blue=255)

@@ -10,6 +10,8 @@ import { createSolids } from './solid.js';
 import { createShows } from './shows.js';
 import { qrSvg } from './qr.js';
 import { openExclusions } from './exclusions.js';
+import { openWhiteCalibration, saveWhite } from './white.js';
+import { whiteShown } from './rgbw.js';
 
 const VIEW_KEY = 'led-studio-view';       // the view options, remembered between visits
 try {
@@ -462,11 +464,11 @@ async function wholeCard(entry) {
     lo = Math.min(lo, y); hi = Math.max(hi, y);
   }
   const xy = raw.map((value) => +value.toFixed(3));              // across and up in the same unit: the painter fits it to the card
-  const bytes = new Uint8Array(frames * leds.length * 3);
+  const bytes = new Uint8Array(frames * leds.length * 3), [wr, wg, wb] = previewWhite();
   for (let f = 0, o = 0; f < frames; f++) {
     for (const i of leds) {
       const s = (f * stepFrame * n + i) * 4, w = a.data[s + 3];
-      bytes[o++] = Math.min(255, a.data[s] + w); bytes[o++] = Math.min(255, a.data[s + 1] + (w * 178 >> 8)); bytes[o++] = Math.min(255, a.data[s + 2] + (w * 111 >> 8));      // (the white LED is a warm white: #ffb16e at full, the white of 3000 K)
+      bytes[o++] = Math.min(255, a.data[s] + (w * wr >> 8)); bytes[o++] = Math.min(255, a.data[s + 1] + (w * wg >> 8)); bytes[o++] = Math.min(255, a.data[s + 2] + (w * wb >> 8));      // (the white LED: see previewWhite)
     }
   }
   return { fps: +(a.fps / stepFrame).toFixed(3), frames, count: leds.length, xy, bytes, seconds: a.frameCount / a.fps, whole: true };
@@ -631,7 +633,7 @@ function showConnection() {
 let connectionSeen = '', watching = false;
 const connectionKey = list => JSON.stringify(list.map(s => [s.id, s.name, s.away || 0,
   (s.devices || []).map(d => [d.target, d.ip, d.name, d.online !== false]),
-  s.frameRates?.devices.map(d => [d.index, d.target, d.name, d.fps])]));
+  s.frameRates?.devices.map(d => [d.index, d.target, d.name, d.fps, d.white, d.balance])]));
 async function watchConnection() {
   if (watching) { return; }
   watching = true;
@@ -647,6 +649,8 @@ async function watchConnection() {
     for (const device of scene.frameRates?.devices || []) {
       const warning = document.getElementById(rateWarningId(scene, device));
       if (warning) { showRateWarning(warning, device); }
+      const wifi = document.getElementById(wifiId(scene, device));
+      if (wifi) { showWifi(wifi, device); }
     }
   }
   const seen = connectionKey(got.scenes);
@@ -719,14 +723,16 @@ function drawSync() {
 // A phone or another tab can change the rate too. Only the fastest member sets the
 // shared drawing's frame count. Changing a slower member needs no new drawing.
 async function refreshRates(list) {
-  const key = JSON.stringify(list.filter(s => s.frameRates?.fps).map(s => [s.id, s.frameRates.fps]));
+  // (the white LED's calibration also changes what the designs send: they are drawn again for it as well)
+  const key = JSON.stringify(list.filter(s => s.frameRates?.fps).map(s => [s.id, s.frameRates.fps, s.frameRates.whiteMark || '']));
   const previous = publishing.rates;
   publishing.rates = key;
   if (!state.layout) { return; }
   // Scene lists and the current layout arrive independently on startup. Also
   // compare the loaded rate so a failed or out-of-order read can recover.
   const here = list.find(s => s.id === state.sceneId);
-  const changed = !state.none && here?.frameRates?.fps && here.frameRates.fps !== state.layout.playbackFps;
+  const changed = !state.none && here?.frameRates?.fps && (here.frameRates.fps !== state.layout.playbackFps ||
+    (here.frameRates.whiteMark || '') !== (state.layout.whiteMark || ''));
   const redraw = previous && previous !== key;
   if (redraw) { publishAll(); }
   if (!redraw && !changed) { return; }
@@ -738,7 +744,7 @@ async function refreshRates(list) {
     try {
       fresh = await sceneLayout(here);
       if (publishing.rateRead !== read || publishing.rates !== key || state.layout !== old ||
-          fresh.playbackFps !== here.frameRates.fps) { return; }
+          fresh.playbackFps !== here.frameRates.fps || (fresh.whiteMark || '') !== (here.frameRates.whiteMark || '')) { return; }
     } catch (err) { return; }      // Retry when the next scene list arrives.
     finally { if (publishing.rateRead === read) { publishing.rateRead = null; } }
     // Never give unsaved map edits a newer revision if the underlying map also changed.
@@ -760,6 +766,25 @@ async function refreshRates(list) {
 }
 
 const rateWarningId = (scene, device) => 'rate-warning-' + scene.id + '-' + device.target;
+const wifiId = (scene, device) => 'wifi-' + scene.id + '-' + device.target;
+// The WiFi signal the device last reported, in bars as a phone shows them, with the number for those who want it.
+const wifiBars = { strong: 4, good: 3, weak: 2, 'very weak': 1 };
+function showWifi(badge, device) {
+  const known = typeof device.rssi === 'number' && wifiBars[device.signal];
+  const text = known ? `WiFi ${device.signal} · ${device.rssi} dBm` : '';
+  if (badge.wifiText === text) { return; }
+  badge.wifiText = text;
+  badge.textContent = '';
+  badge.hidden = !known;
+  if (!known) { return; }
+  const bars = el('span', { className: 'dev-wifi-bars' });
+  for (let i = 1; i <= 4; i++) { bars.append(el('i', { className: i <= wifiBars[device.signal] ? 'on' : '' })); }
+  badge.append(bars, el('span', { textContent: text }));
+  badge.className = 'dev-wifi level-' + device.signal.replace(' ', '-');
+  badge.title = device.signal === 'weak' || device.signal === 'very weak'
+    ? 'A weak WiFi signal can make the lights stutter. Move the router or the controller closer, or lower the frame rate.'
+    : 'The WiFi signal this controller reports. Read about once a minute.';
+}
 const frameRateOptions = [9, 12, 15, 20, 25, 30, 40];
 function showRateWarning(warning, device) {
   let text = device.timingWarning ? 'Frame timing issues detected.' : '';
@@ -812,7 +837,139 @@ function frameRatePicker(scene, device) {
       await loadScenes();
     }
   });
-  return [el('label', { className: 'dev-fps' }, 'Frame rate', pick), warning];
+  const wifi = el('span', { className: 'dev-wifi', id: wifiId(scene, device), hidden: true });
+  showWifi(wifi, device);
+  return [el('label', { className: 'dev-fps' }, 'Frame rate', pick), warning, wifi];     // the signal is shown first (CSS order)
+}
+
+// The calibration of a Twinkly device (see white.js): its color balance, and on a four-color device its white LED,
+// which shows the white of every color while it is switched on.
+function whiteControls(scene, device) {
+  const calibrate = el('button', { type: 'button', textContent: device.white ? 'Calibrate…' : 'Calibrate colors…' });
+  calibrate.title = device.white ? 'Balance red, green and blue, and calibrate the white LED, with tests on the lights.'
+    : 'Balance red, green and blue with a test on the lights, so colors look as they do on screen.';
+  if (!device.white) {
+    calibrate.addEventListener('click', async () => {
+      const result = await openWhiteCalibration(scene, device, calibrationPeers(scene, device));
+      if (!result) { return; }
+      try { await whiteSaved(scene, device, result, 'colors calibrated. The designs are drawn again for it.'); }
+      finally { ++rateWrite; }
+    });
+    return [el('span', { className: 'dev-white' }), calibrate];
+  }
+  const tick = el('input', { type: 'checkbox', checked: device.white.on });
+  tick.setAttribute('aria-label', 'Use the white LED of ' + device.name + ' for every color');
+  const saved = (result, text) => whiteSaved(scene, device, result, text);
+  tick.addEventListener('change', async () => {
+    tick.disabled = true;
+    try {
+      await saved(await saveWhite(scene, device, { on: tick.checked }), tick.checked ? 'white LED used for every color.' : 'white LED only for whites chosen in kelvin.');
+    } catch (err) {
+      tick.checked = device.white.on;
+      const note = $('#device-note');
+      note.className = 'note bad';
+      note.textContent = err.message || 'Could not save the white LED setting.';
+    } finally {
+      ++rateWrite;
+      tick.disabled = false;
+    }
+  });
+  calibrate.addEventListener('click', async () => {
+    const result = await openWhiteCalibration(scene, device, calibrationPeers(scene, device));
+    if (!result) { return; }
+    try { await saved(result, 'calibrated. The designs are drawn again for it.'); }
+    finally { ++rateWrite; }
+  });
+  return [el('label', { className: 'tick dev-white', title: 'Mixes the white LED into every color: warm whites and pastels come out fuller. Off, it is only used for whites chosen in kelvin in the Effect Wizard.' },
+    tick, 'White LED'), calibrate];
+}
+
+// The other Twinkly devices a calibration can be copied to: those of this scene, then those of the other scenes.
+function calibrationPeers(scene, device) {
+  const list = [scenes.list.find(s => s.id === scene.id) || scene, ...scenes.list.filter(s => s.id !== scene.id)];
+  return list.flatMap(s => (s.frameRates?.devices || [])
+    .filter(d => !(s.id === scene.id && d.target === device.target)).map(d => ({ scene: s, device: d })));
+}
+
+async function whiteSaved(scene, device, result, text) {
+  const row = result.devices.find(d => d.target === device.target);
+  if (!row) { throw new Error('Choose the device again.'); }
+  device.white = row.white;
+  device.balance = row.balance;
+  const current = scenes.list.find(s => s.id === scene.id);
+  if (current) {
+    current.frameRates = result;
+    if (current.maps && result.map) { current.maps.revision = result.map; }
+    await refreshRates(scenes.list);
+  }
+  const note = $('#device-note');
+  note.className = 'note good';
+  note.textContent = device.name + ' · ' + text;
+  if (result.copied || result.failed) {
+    // Copied to other devices: each scene saved its own and draws its designs again; read them all back.
+    const names = list => list.map(d => d.name).join(', ');
+    if (result.copied.length) { note.textContent += ' Copied to ' + names(result.copied) + '.'; }
+    if (result.failed.length) {
+      note.className = 'note bad';
+      note.textContent += ' Could not copy to ' + result.failed.map(d => d.name + ' (' + d.error + ')').join(', ') + '.';
+    }
+    await loadScenes();
+  }
+}
+
+// The effects a Twinkly controller keeps in its own memory (put there by the Twinkly app or by LED Studio): read
+// when the box is opened, since asking takes a moment, and deleted one at a time.
+function storedEffectsBox(scene, device) {
+  const box = el('details', { className: 'dev-effects' });
+  const body = el('div', { className: 'dev-effects-body' });
+  box.append(el('summary', { textContent: 'Effects on this controller' }), body);
+  const say = (text, bad) => { body.textContent = ''; body.append(el('p', { className: 'dev-effects-note' + (bad ? ' bad' : ''), textContent: text })); };
+  async function send(path, extra) {
+    const res = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Scene': scene.id },
+      body: JSON.stringify(Object.assign({ target: device.target }, extra || {})) });
+    if (res.status === 409) { throw new Error('The device changed. Reload and try again.'); }
+    if (!res.ok) { throw new Error((await res.text()) || 'The controller did not answer.'); }
+    return res.json();
+  }
+  function show(got) {
+    body.textContent = '';
+    const used = got.capacity ? got.capacity - got.free : null;
+    const fps = device.fps || 20;
+    if (got.capacity) {
+      const meter = el('div', { className: 'dev-effects-meter' }, el('i', { style: `width: ${Math.min(100, Math.round(100 * used / got.capacity))}%` }));
+      body.append(meter, el('p', { className: 'dev-effects-note', textContent:
+        `${got.movies.length}${got.most ? ' of ' + got.most : ''} effects · ${got.free.toLocaleString()} of ${got.capacity.toLocaleString()} frames free (about ${Math.floor(got.free / fps)} s at ${fps} fps)` }));
+    }
+    if (!got.movies.length) { body.append(el('p', { className: 'dev-effects-note', textContent: 'No effects are kept on this controller.' })); return; }
+    const list = el('ul', { className: 'dev-effects-list' });
+    for (const m of got.movies) {
+      const tags = [];
+      if (m.studio === 'current') { tags.push(el('span', { className: 'tag', textContent: 'LED Studio', title: m.design ? `A copy of "${m.design}" as it is now` : '' })); }
+      if (m.studio === 'older') { tags.push(el('span', { className: 'tag old', textContent: 'LED Studio · older version', title: 'A copy of an LED Studio effect that has been changed or deleted since' })); }
+      if (m.playing) { tags.push(el('span', { className: 'tag on', textContent: 'Playing' })); }
+      const del = el('button', { type: 'button', textContent: 'Delete' });
+      del.setAttribute('aria-label', `Delete ${m.name} from ${device.name}`);
+      del.addEventListener('click', async () => {
+        const where = m.studio ? ' The effect itself stays in LED Studio.' : ' It is then gone from the Twinkly app too.';
+        if (!await ask(`Delete "${m.name}" from ${device.name}?${m.playing ? ' The lights switch off, as it is playing.' : ''}${where}`, { yes: 'Delete' })) { return; }
+        for (const b of list.querySelectorAll('button')) { b.disabled = true; }
+        del.textContent = 'Deleting…';
+        try { show(await send('api/device/effects/delete', { uniqueId: m.uniqueId })); }
+        catch (err) { say(err.message || 'That did not delete.', true); }
+      });
+      const length = m.seconds != null ? `${m.seconds} s · ${m.frames} frames at ${m.fps} fps` : `${m.frames} frames`;
+      list.append(el('li', {}, el('span', { className: 'name', textContent: m.name }), ...tags,
+        el('span', { className: 'len', textContent: length }), del));
+    }
+    body.append(list);
+  }
+  box.addEventListener('toggle', async () => {
+    if (!box.open) { return; }
+    say('Asking the controller…');
+    try { show(await send('api/device/effects')); }
+    catch (err) { say(err.message || 'The controller did not answer.', true); }
+  });
+  return box;
 }
 
 // The Devices page: every scene and the devices in it, each with a name of your own. These names are what the
@@ -887,7 +1044,9 @@ function drawDevices() {
         nameField(d.name, 'Name of this device', (name) => renameDevice(s, d, name)),
         el('span', { className: 'dev-info', textContent: `${d.leds.toLocaleString()} lights · ${d.type === 'hue' ? 'Hue area' : d.type === 'govee' ? 'Govee light' : d.kind} · ${String(d.ip).split('#')[0]}` }),
         d.online === false ? el('span', { className: 'dev-away', title: 'It is not answering. Check it is powered on and connected to WiFi; it is picked up again by itself when it comes back.', textContent: 'Not connected' }) : '',
-        ...(rate ? frameRatePicker(s, rate) : [])));
+        ...(rate ? frameRatePicker(s, rate) : []),
+        ...(rate ? whiteControls(s, rate) : [])));
+      if (rate) { card.append(storedEffectsBox(s, rate)); }
     }
     card.append(mapBox);
     box.append(card);
@@ -1123,7 +1282,9 @@ async function publishAll() {
         else { group.push({ s, to, layout, x }); }
       }
     }
-    const priority = batch => batch[0].x.playing ? 1 : 0;
+    // What is playing first, then favorites and effects in a playlist or timer ("first"), then the rest.
+    // (The server draws designs again by itself after a calibration change; these are the ones it cannot.)
+    const priority = batch => batch.some(({ x }) => x.playing) ? 2 : batch.some(({ x }) => x.first) ? 1 : 0;
     const ordered = Array.from(batches.values()).sort((a, b) => priority(b) - priority(a));
     for (const batch of ordered) {
       if (rates !== publishing.rates) { publishing.again = true; break; }
@@ -1544,6 +1705,33 @@ function bindAdvanced() {
 }
 
 // ---------- light or dark ----------
+
+// Pausing LED Studio, for every scene: it lets go of the lights and asks them nothing, so that their own apps
+// (the Twinkly app) can use them. The Remote has the same switch, so the state is read again now and then.
+function showPause(on) {
+  const button = $('#pause-toggle');
+  button.setAttribute('aria-pressed', String(on));
+  $('#pause-label').textContent = on ? 'Paused · Resume LED Studio' : 'Pause LED Studio';
+}
+async function readPause() {
+  try { showPause(!!(await (await fetch('api/pause')).json()).paused); } catch (err) { /* an older server: no pause */ }
+}
+function bindPause() {
+  const button = $('#pause-toggle');
+  button.addEventListener('click', async () => {
+    const on = button.getAttribute('aria-pressed') !== 'true';
+    if (on && !await ask('Pause LED Studio? It stops playing and leaves the lights to their own apps, such as the Twinkly app, until you resume it. Timers do not run while it is paused.', { yes: 'Pause' })) { return; }
+    button.disabled = true;
+    try {
+      const res = await fetch('api/pause', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ on }) });
+      if (!res.ok) { throw new Error(await res.text()); }
+      showPause(!!(await res.json()).paused);
+    } catch (err) { await tell(err.message || 'That did not go through.'); }
+    finally { button.disabled = false; }
+  });
+  readPause();
+  setInterval(() => { if (!document.hidden) { readPause(); } }, 10000);
+}
 
 function bindTheme() {
   const root = document.documentElement;
@@ -2678,6 +2866,14 @@ function treeFollow() {
   session.sendTimer = setTimeout(() => sendPreview(session, a), 350);
 }
 
+// How the screen shows a frame's white (W) for a scene: [r, g, b] in 256ths (see whiteShown in rgbw.js). The warm
+// white of 3000 K, unless the scene's first four-color device has its white LED switched off for mixing: then W is
+// its white LED alone, in the color it was calibrated to. One white for the whole scene, even if its devices differ.
+function previewWhite(sceneId) {
+  const s = scenes.list.find(x => x.id === (sceneId || state.sceneId));
+  return whiteShown(s?.frameRates?.devices.find(row => row.white)?.white);
+}
+
 // A small moving picture of an effect: a few hundred LEDs seen from the front. Used for the cards on the
 // My effects page, the Effect Wizard's starting points and the mobile view.
 function previewOf(a, coords, sceneId, layout) {
@@ -2685,12 +2881,12 @@ function previewOf(a, coords, sceneId, layout) {
   const n = a.ledCount;
   const { leds, xy, seen } = thumbDots(c, n, sceneShape(c, own ? own.strings : null, own ? own.tall : undefined));
   const stepFrame = Math.max(1, Math.ceil(a.frameCount / 120)), frames = Math.ceil(a.frameCount / stepFrame);
-  const rgbBytes = new Uint8Array(frames * leds.length * 3);
+  const rgbBytes = new Uint8Array(frames * leds.length * 3), [wr, wg, wb] = previewWhite(sceneId);
   for (let f = 0, o = 0; f < frames; f++) {
     const base = f * stepFrame * n * 4;
     for (let q = 0; q < leds.length; q++) {
       const s = base + leds[q] * 4, w = a.data[s + 3], vis = seen[q];
-      rgbBytes[o++] = Math.min(255, a.data[s] + w) * vis; rgbBytes[o++] = Math.min(255, a.data[s + 1] + (w * 178 >> 8)) * vis; rgbBytes[o++] = Math.min(255, a.data[s + 2] + (w * 111 >> 8)) * vis;
+      rgbBytes[o++] = Math.min(255, a.data[s] + (w * wr >> 8)) * vis; rgbBytes[o++] = Math.min(255, a.data[s + 1] + (w * wg >> 8)) * vis; rgbBytes[o++] = Math.min(255, a.data[s + 2] + (w * wb >> 8)) * vis;
     }
   }
   return { fps: +(a.fps / stepFrame).toFixed(3), frames, count: leds.length, xy, bytes: rgbBytes };
@@ -2699,10 +2895,10 @@ function previewOf(a, coords, sceneId, layout) {
 // ---------- playback ----------
 
 function showFrame(f) {
-  const a = state.anim, n = a.ledCount, d = a.data, base = f * n * 4;
+  const a = state.anim, n = a.ledCount, d = a.data, base = f * n * 4, [wr, wg, wb] = previewWhite();
   for (let i = 0, o = base, p = 0; i < n; i++, o += 4, p += 3) {
     const w = d[o + 3];
-    rgb[p] = Math.min(255, d[o] + w); rgb[p + 1] = Math.min(255, d[o + 1] + (w * 178 >> 8)); rgb[p + 2] = Math.min(255, d[o + 2] + (w * 111 >> 8));
+    rgb[p] = Math.min(255, d[o] + (w * wr >> 8)); rgb[p + 1] = Math.min(255, d[o + 1] + (w * wg >> 8)); rgb[p + 2] = Math.min(255, d[o + 2] + (w * wb >> 8));
   }
   viewer.setColors(rgb);
   state.shownFrame = f; state.shownAnim = a;
@@ -2839,7 +3035,14 @@ async function remove() {
 
 const wizard = createWizard({
   currentDevice: () => scenes.current,
-  $, el, NAME_RE, cats, confirmDelete, withPin, previewOf, paintThumb,
+  // The calibration of this scene's lights, for the codes beside a color: the white LED of a four-color device
+  // (or on: false) and the color balance; or null for lights LED Studio does not calibrate.
+  whiteLed() {
+    const here = scenes.list.find(x => x.id === state.sceneId);
+    const d = here?.frameRates?.devices.find(row => row.white) || here?.frameRates?.devices.find(row => row.balance);
+    return d ? Object.assign({ name: d.name, on: false }, d.white || {}, { balance: d.balance }) : null;
+  },
+  $, el, NAME_RE, cats, confirmDelete, withPin, previewOf, paintThumb, previewWhite,
   rearranged,                                               // a kept scene was loaded: the arrangement in use has changed
   treeSay(text) { setTreeStatus(text, 'warn'); },
   layout: () => state.layout, coords: () => state.coords, capacity: () => state.capacity, fps: () => state.fps, profile: () => state.profile,
@@ -2997,6 +3200,7 @@ async function init() {
   try { setup = await (await fetch('api/setup/status')).json(); } catch (err) { /* an older server: carry on as before */ }
   $('#setup-open').addEventListener('click', () => openSetup(setup, false));
   bindTheme();
+  bindPause();
   fetchScenes();
   loadPorts();
   $('#scene-pick').addEventListener('change', () => switchScene($('#scene-pick').value));

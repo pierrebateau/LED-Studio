@@ -48,7 +48,7 @@ static class Core
 {
     public const string Name = "LED Studio";
     public const string Version = "1.392";               // the same number as VERSION in led-studio/server.py
-    public const string Beta = "BETA8";           // the same as BETA in led-studio/server.py
+    public const string Beta = "BETA9";           // the same as BETA in led-studio/server.py
     public static string Shown { get { return Version + (Beta.Length > 0 ? " " + Beta : ""); } }
     public const string InstalledExe = "LED Studio.exe";
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
