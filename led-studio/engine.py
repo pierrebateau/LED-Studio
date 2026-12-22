@@ -1342,15 +1342,33 @@ BALANCE_RANGE = (0.3, 1.0)
 CHANNELS = ("red", "green", "blue")
 
 
-def tidy_balance(given):
-    """A device's color balance as config.json keeps it, or None for the default."""
-    if not isinstance(given, dict):
-        return None
-    out = dict(BALANCE_DEFAULT)
+# Cheap LEDs also lose red faster than blue as they are dimmed: a purple that is right at full brightness turns blue
+# when dim. So a balance can have a second set of the same three, "dim", for a quarter of full brightness (as the
+# eye sees it). Between the two, and below a quarter, each color follows its own curve through both: what is known
+# as a gamma per color, set by eye at two brightness levels instead of as numbers. Without "dim" the balance is the
+# same at every brightness.
+DIM_LEVEL = 0.25
+
+
+def tidy_channels(given, base=BALANCE_DEFAULT):
+    out = dict(base)
     for key in CHANNELS:
         v = given.get(key)
         if type(v) in (int, float) and BALANCE_RANGE[0] <= v <= BALANCE_RANGE[1]:
             out[key] = round(float(v), 3)
+    return out
+
+
+def tidy_balance(given):
+    """A device's color balance as config.json keeps it, or None for the default."""
+    if not isinstance(given, dict):
+        return None
+    out = tidy_channels(given)
+    dim = given.get("dim")
+    if isinstance(dim, dict):
+        dim = tidy_channels(dim, out)              # what it leaves out (or gets wrong) is as at full
+        if dim != out:
+            out["dim"] = dim
     return None if out == BALANCE_DEFAULT else out
 
 
@@ -1358,7 +1376,24 @@ def balance_of(c):
     """The color balance of a Twinkly device, or None for other lights (a Hue bridge or Govee light balances its own)."""
     if getattr(c, "kind", "twinkly") != "twinkly":
         return None
-    return dict(getattr(c, "balance", None) or BALANCE_DEFAULT)
+    out = dict(getattr(c, "balance", None) or BALANCE_DEFAULT)
+    if "dim" in out:
+        out["dim"] = dict(out["dim"])
+    return out
+
+
+def balance_curves(bal):
+    """For red, green and blue: (balance at full brightness, power). At eye level x (0 to 1) the color is dimmed by
+    balance * x ** power, which is the dim balance at DIM_LEVEL. The same sums as curvesOf in rgbw.js."""
+    bal = bal or BALANCE_DEFAULT
+    dim = bal.get("dim") or bal
+    return [(bal[k], math.log(dim[k] / bal[k]) / math.log(DIM_LEVEL) if dim[k] != bal[k] else 0.0) for k in CHANNELS]
+
+
+def level_gain(curve, x):
+    """How much one color is dimmed at eye level x, on the curve from balance_curves."""
+    full, power = curve
+    return full * min(1.0, x) ** power if power and x > 0 else full
 
 
 def has_white(c):
@@ -1375,7 +1410,8 @@ def white_of(c):
 def white_mark():
     """The white calibration and color balance of every Twinkly device: designs are drawn again when either changes."""
     marks = [[member_key(c), w["on"], w["kelvin"], w["gain"], w["amount"]] for c in CONTROLLERS for w in [white_of(c)] if w and w["on"]]
-    marks += [[member_key(c), [b[k] for k in CHANNELS]] for c in CONTROLLERS for b in [balance_of(c)] if b and b != BALANCE_DEFAULT]
+    marks += [[member_key(c), [b[k] for k in CHANNELS]] + ([[b["dim"][k] for k in CHANNELS]] if "dim" in b else [])
+              for c in CONTROLLERS for b in [balance_of(c)] if b and b != BALANCE_DEFAULT]
     return hashlib.sha1(json.dumps(marks).encode()).hexdigest()[:12] if marks else ""
 
 
@@ -1389,16 +1425,18 @@ def white_mixer(cal, bal=None):
     bytes for the LEDs, with the white LED calibrated by cal and red, green and blue balanced by bal. Already
     corrected for real LEDs (no GAMMA after it)."""
     wc, amount, warm = white_light(cal), cal["amount"], [v / 255.0 for v in WARM_RGB]
-    gains = [(bal or BALANCE_DEFAULT)[k] for k in CHANNELS]
+    curves = balance_curves(bal)
     seen = {}
 
     def mix(key):
         out = seen.get(key)
         if out is None:
             r, g, b, w = key
-            light = [((v / 255.0) + w / 255.0 * k) ** 2.5 for v, k in zip((r, g, b), warm)]
+            level = [(v / 255.0) + w / 255.0 * k for v, k in zip((r, g, b), warm)]
+            light = [x ** 2.5 for x in level]
             share = min(1.0, amount * min(l / c for l, c in zip(light, wc))) if amount > 0 else 0.0
-            rgb = [max(0, min(255, int((l - share * c) * k * 255.0 + 1e-9))) for l, c, k in zip(light, wc, gains)]
+            rgb = [max(0, min(255, int((l - share * c) * level_gain(cv, x) * 255.0 + 1e-9)))
+                   for l, c, cv, x in zip(light, wc, curves, level)]
             out = seen[key] = bytes([int(share * 255.0 + 1e-9)] + rgb)
         return out
     return mix
@@ -1407,7 +1445,7 @@ def white_mixer(cal, bal=None):
 def balance_mixer(c, bal):
     """Like white_mixer, for a Twinkly device whose white LED (if it has one) only shows the Effect Wizard's whites:
     its red, green and blue corrected for real LEDs each by their own share of the balance."""
-    tables = [bytes(int((v / 255.0) ** 2.5 * bal[k] * 255.0) for v in range(256)) for k in CHANNELS]
+    tables = [bytes(int((v / 255.0) ** 2.5 * level_gain(cv, v / 255.0) * 255.0) for v in range(256)) for cv in balance_curves(bal)]
     seen, four = {}, c.bytes_per_led == 4
 
     def mix(key):
@@ -1548,6 +1586,23 @@ def balance_asked(body, base):
             if type(v) not in (int, float) or not BALANCE_RANGE[0] <= v <= BALANCE_RANGE[1]:
                 raise StudioError("Choose %s from 30%% to 100%%." % key)
             out[key] = round(float(v), 3)
+    if "dim" in body:                                # None: the same balance at every brightness
+        dim = body["dim"]
+        if dim is None:
+            out.pop("dim", None)
+        elif isinstance(dim, dict):
+            was = dict(out.get("dim") or {k: out[k] for k in CHANNELS})
+            for key in CHANNELS:
+                if key in dim:
+                    v = dim[key]
+                    if type(v) not in (int, float) or not BALANCE_RANGE[0] <= v <= BALANCE_RANGE[1]:
+                        raise StudioError("Choose %s when dim from 30%% to 100%%." % key)
+                    was[key] = round(float(v), 3)
+            out["dim"] = was
+        else:
+            raise StudioError("Choose the balance when dim.")
+    if "dim" in out and all(out["dim"][k] == out[k] for k in CHANNELS):
+        del out["dim"]                               # the same as at full brightness
     return out
 
 
@@ -1581,18 +1636,20 @@ def white_settings(body=None):
                         c.name, "on" if cal["on"] else "off", cal["kelvin"], round(cal["gain"] * 100), round(cal["amount"] * 100)))
                 if "balance" in changes:
                     c.balance = tidy_balance(bal)
-                    note("Color balance of %s: red %d%%, green %d%%, blue %d%%" % (
-                        c.name, *(round(bal[k] * 100) for k in CHANNELS)))
+                    note("Color balance of %s: red %d%%, green %d%%, blue %d%%%s" % (
+                        c.name, *(round(bal[k] * 100) for k in CHANNELS),
+                        "; when dim red %d%%, green %d%%, blue %d%%" % tuple(round(bal["dim"][k] * 100) for k in CHANNELS)
+                        if "dim" in bal else ""))
         return dict(frame_rates(), map=map_mark())
 
 
 def white_test_block(c, cal, bal=None):
     """Runs of five lights, by turns the white LED alone at half and the same white made from red, green and blue:
     calibrated well, the two look alike."""
-    wc, gains = white_light(cal), [(bal or BALANCE_DEFAULT)[k] for k in CHANNELS]
+    wc, curves = white_light(cal), balance_curves(bal)
     half = 0.5 ** 2.5                                           # half as bright as the eye sees it
-    made, w = [min(255, int(v * half * k * 255.0)) for v, k in zip(wc, gains)], int(half * 255.0)    # (gain is at most 2: never past full)
-    alone, mixed = bytes([w, 0, 0, 0]), bytes([0] + made)
+    made = [min(255, int(v * half * level_gain(cv, (v * half) ** 0.4) * 255.0)) for v, cv in zip(wc, curves)]
+    alone, mixed = bytes([int(half * 255.0), 0, 0, 0]), bytes([0] + made)
     return b"".join(alone if (i // 5) % 2 == 0 else mixed for i in range(c.leds))
 
 

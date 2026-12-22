@@ -1,7 +1,11 @@
 """The white LED of four-color devices: every color's white is moved to it, as calibrated. No network or real lights."""
 import io
 import json
+import math
 from pathlib import Path
+import random
+import shutil
+import subprocess
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock
@@ -179,6 +183,123 @@ class White(unittest.TestCase):
         self.assertEqual(tuple(block[:4]), (0, 255, int(255 * 0.8), 255))       # w, r, g, b: no white LED
         with self.assertRaises(self.e.StudioError):
             self.e.white_test(dict(action="show", owner="calibrate-2", target=self.target, mode="color", color="purple"))
+
+    def test_dim_balance_is_checked_and_kept(self):
+        for bad in [dict(dim=dict(blue=0.2)), dict(dim=dict(red="1")), dict(dim=[1, 1, 1]), dict(dim=True)]:
+            with self.assertRaises(self.e.StudioError, msg=bad):
+                self.calibrate(**bad)
+        mark = self.e.white_mark()
+        saved = self.calibrate(blue=0.8, dim=dict(blue=0.6))
+        self.assertEqual(saved["devices"][0]["balance"], dict(self.e.BALANCE_DEFAULT, blue=0.8, dim=dict(self.e.BALANCE_DEFAULT, blue=0.6)))
+        self.assertNotEqual(self.e.white_mark(), mark)
+        config = json.loads(Path(self.e.CONFIG_PATH).read_text())
+        self.assertEqual(config["controllers"][0]["balance"]["dim"]["blue"], 0.6)
+        self.server.save_setup(self.left, rgbw_group())                           # the Setup Wizard keeps it
+        self.c = self.e.CONTROLLERS[0]
+        self.assertEqual(self.e.balance_of(self.c)["dim"]["blue"], 0.6)
+        self.calibrate(blue=0.9)                                                  # the full balance alone changes
+        self.assertEqual(self.e.balance_of(self.c)["dim"]["blue"], 0.6)
+        self.calibrate(dim=dict(blue=0.9))                                        # the same as at full: dropped
+        self.assertNotIn("dim", self.e.balance_of(self.c))
+        self.calibrate(dim=dict(red=0.7))
+        self.calibrate(dim=None)                                                  # the same at every brightness again
+        self.assertEqual(self.e.balance_of(self.c), dict(self.e.BALANCE_DEFAULT, blue=0.9))
+        self.assertEqual(self.e.tidy_balance(dict(red=1, green=1, blue=1, dim=dict(red=1, green=1, blue=1))), None)
+        self.assertEqual(self.e.tidy_balance(dict(blue=0.8, dim=dict(green=0.5, blue=9))),
+                         dict(self.e.BALANCE_DEFAULT, blue=0.8, dim=dict(self.e.BALANCE_DEFAULT, green=0.5, blue=0.8)))
+
+    def test_defaults_are_the_previous_conversion(self):
+        """The sums before balances had a dim side, byte for byte."""
+        warm = [v / 255.0 for v in self.e.WARM_RGB]
+        rnd = random.Random(7)
+        colors = [(r, g, b, w) for r in (0, 1, 2, 64, 128, 200, 255) for g in (0, 3, 99, 255) for b in (0, 17, 180, 255) for w in (0, 40, 255)]
+        colors += [tuple(rnd.randrange(256) for _ in range(4)) for _ in range(500)]
+        for cal in [self.e.WHITE_DEFAULT, dict(self.e.WHITE_DEFAULT, kelvin=4500, gain=1.4, amount=0.6)]:
+            for bal in [None, dict(self.e.BALANCE_DEFAULT, red=0.85, blue=0.55)]:
+                gains = [(bal or self.e.BALANCE_DEFAULT)[k] for k in self.e.CHANNELS]
+                wc = self.e.white_light(cal)
+                mix = self.e.white_mixer(cal, bal)
+                for r, g, b, w in colors:
+                    light = [((v / 255.0) + w / 255.0 * k) ** 2.5 for v, k in zip((r, g, b), warm)]
+                    share = min(1.0, cal["amount"] * min(l / c for l, c in zip(light, wc)))
+                    rgb = [max(0, min(255, int((l - share * c) * k * 255.0 + 1e-9))) for l, c, k in zip(light, wc, gains)]
+                    self.assertEqual(mix((r, g, b, w)), bytes([int(share * 255.0 + 1e-9)] + rgb))
+                old = bytes(int((v / 255.0) ** 2.5 * gains[0] * 255.0) for v in range(256))
+                self.assertEqual(bytes(self.e.balance_mixer(self.c, bal or self.e.BALANCE_DEFAULT)((v, 0, 0, 0))[1] for v in range(256)), old)
+        self.assertEqual(bytes(self.e.balance_mixer(self.c, self.e.BALANCE_DEFAULT)((0, 0, v, 0))[3] for v in range(256)), self.e.GAMMA)
+
+    def test_dim_balance_follows_a_curve_per_color(self):
+        self.calibrate(on=False, blue=0.8, dim=dict(blue=0.5))
+        blue = lambda v: self.split(0, 0, v, 0)[3]
+        self.assertEqual(blue(255), int(255 * 0.8))                              # the full balance at full
+        quarter = (64 / 255.0) ** 2.5
+        self.assertAlmostEqual(blue(64), int(quarter * 0.5 * (64 / 255.0 / 0.25) ** (math.log(0.5 / 0.8) / math.log(0.25)) * 255), delta=0)
+        self.assertEqual(self.split(0, 0, 0, 0), (0, 0, 0, 0))
+        self.assertEqual(self.split(255, 0, 0, 0)[1], 255)                        # red has no curve
+        gain = lambda v: self.e.level_gain(self.e.balance_curves(self.e.balance_of(self.c))[2], v / 255.0)
+        self.assertAlmostEqual(gain(255), 0.8)
+        self.assertAlmostEqual(self.e.level_gain(self.e.balance_curves(self.e.balance_of(self.c))[2], 0.25), 0.5)
+        self.assertTrue(0.5 < gain(128) < 0.8)                                    # gradually between the two
+        sent = [blue(v) for v in range(256)]
+        self.assertEqual(sent, sorted(sent))                                      # brighter never sends less
+        # With the white LED on, the same curve dims what red, green and blue still give.
+        self.calibrate(on=True, blue=1.0, dim=dict(blue=0.4))
+        bright, dim = self.split(0, 0, 255, 0), self.split(0, 0, 64, 0)
+        self.assertEqual(bright[3], 255)
+        self.assertLess(dim[3], self.e.GAMMA[64])
+        # A dim balance where red is what falls off: red dimmed less when dim.
+        self.calibrate(red=0.6, blue=1.0, dim=dict(red=1.0, blue=1.0))
+        self.assertEqual(self.split(255, 0, 0, 0)[1], int(255 * 0.6 + 1e-9))
+        self.assertEqual(self.split(64, 0, 0, 0)[1], int(quarter * 255))
+        sent = [self.split(v, 0, 0, 0)[1] for v in range(0, 256, 5)]
+        self.assertEqual(sent, sorted(sent))
+
+    @unittest.skipUnless(shutil.which("node"), "needs node")
+    def test_effect_wizard_sums_are_the_same(self):
+        """rgbw.js shows in the Effect Wizard what split_frames sends: the same bytes, for many colors and calibrations."""
+        rnd = random.Random(2512)
+        e, cases = self.e, []
+        for i in range(3000):
+            hexc = "#%06x" % rnd.randrange(1 << 24) if i % 3 else "#%02x%02x%02x" % tuple(rnd.choice((0, 1, 2, 63, 64, 128, 255, rnd.randrange(256))) for _ in range(3))
+            bal = None if i % 7 == 0 else {k: round(rnd.uniform(0.3, 1.0), 2) for k in e.CHANNELS}
+            if bal and i % 2:
+                bal["dim"] = {k: round(rnd.uniform(0.3, 1.0), 2) if rnd.random() < 0.7 else bal[k] for k in e.CHANNELS}
+            bal = e.tidy_balance(bal) if bal else None
+            cal = None if i % 5 == 0 else dict(on=i % 4 != 1, kelvin=rnd.randrange(20, 66) * 100,
+                                               gain=round(rnd.uniform(0.3, 2.0), 2), amount=round(rnd.uniform(0, 1), 2))
+            v = int(hexc[1:], 16)
+            color = ((v >> 16) & 255, (v >> 8) & 255, v & 255, 0)
+            if cal and cal["on"]:
+                w, r, g, b = e.white_mixer(cal, bal)(color)
+            elif cal or bal:
+                w, r, g, b = e.balance_mixer(self.c, bal or e.BALANCE_DEFAULT)(color)
+            else:
+                w, (r, g, b) = 0, (e.GAMMA[x] for x in color[:3])
+            cases.append(dict(hex=hexc, cal=dict(cal or dict(on=False), balance=bal) if cal or bal else None, want=[r, g, b, w]))
+        root = Path(__file__).resolve().parent.parent
+        script = """
+            import fs from 'node:fs';
+            (0, eval)(fs.readFileSync(process.argv[1] + '/runtime/Compose.js', 'utf8'));
+            const { toLamp, fromLamp } = await import(process.argv[1] + '/studio/js/rgbw.js');
+            const cases = JSON.parse(fs.readFileSync(0, 'utf8'));
+            const out = cases.map(c => {
+              const got = toLamp(c.hex, c.cal), back = fromLamp(got, c.cal);
+              return { got, back: back.hex };
+            });
+            process.stdout.write(JSON.stringify(out));
+        """
+        run = subprocess.run(["node", "--input-type=module", "-e", script, str(root)], input=json.dumps(cases),
+                             capture_output=True, text=True, timeout=60)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        out = json.loads(run.stdout)
+        wrong = [(c, o["got"]) for c, o in zip(cases, out) if o["got"] != c["want"]]
+        self.assertEqual(wrong[:5], [], "%d of %d differ" % (len(wrong), len(cases)))
+        # And back: a color sent with no white LED and not too dark is read back as itself, near enough.
+        for c, o in zip(cases, out):
+            if c["want"][3] == 0 and min(c["want"][:3]) >= 40:
+                a, b = int(c["hex"][1:], 16), int(o["back"][1:], 16)
+                for s in (16, 8, 0):
+                    self.assertLessEqual(abs((a >> s & 255) - (b >> s & 255)), 3, (c, o))
 
     def test_route(self):
         h = object.__new__(self.server.Front)
