@@ -17,6 +17,7 @@
 ### New effects
 
 - **146 Hue scenes** in the new **Hue scenes** category, made from the colors of the Philips Hue scene gallery (from the palettes collected by [hass-scene_presets](https://github.com/Hypfer/hass-scene_presets)). Each group moves its own way: slow flowing color for Cozy and Peaceful, misty night skies with stars for Serenity, lively color for Party vibes, twinkling bulbs for Winter holidays, and the Hue whites as steady white light.
+- **10 Hue light effects** in the new **Hue effects** category: Candle, Fireplace, Sparkle, Glisten, Opal, Prism, Underwater, Cosmos, Sunbeam and Enchant. Candle, Sparkle, Glisten and Sunbeam use the warm whites of the white LED.
 
 ## LED Studio v1.392 BETA8
 
