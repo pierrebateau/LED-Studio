@@ -8,6 +8,7 @@
 - **Calibrate the white LED** in **Devices → Calibrate…**: the lights show runs of white LED next to the same white made from red, green and blue. Move the color and brightness sliders until they match, and choose how much of each color's white the white LED takes.
 - Switch the white LED off for a device in Studio or in the device settings on your phone to go back to the previous behavior.
 - **Balance the colors of each Twinkly controller** (RGB and RGBW): purple that looks blue, or orange that looks yellow, is fixed by lowering blue or green. The lights show a test color next to the same color on screen while you move the red, green and blue sliders.
+- **Changing the calibration is fast now**: the server updates your effects by itself in the background, without Studio or your phone drawing them all again. To do this each effect keeps the colors Studio drew for it, packed small beside it (about a third of the effect's own size). Effects saved before this update are drawn again once by Studio, as before. When effects do need drawing again (a new map or frame rate), the one playing goes first, then your favorites and effects in playlists and timers.
 
 ### Effect Wizard
 
