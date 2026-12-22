@@ -1348,6 +1348,7 @@ CHANNELS = ("red", "green", "blue")
 # as a gamma per color, set by eye at two brightness levels instead of as numbers. Without "dim" the balance is the
 # same at every brightness.
 DIM_LEVEL = 0.25
+TEST_LEVELS = (25, 50, 100)
 
 
 def tidy_channels(given, base=BALANCE_DEFAULT):
@@ -1606,6 +1607,14 @@ def balance_asked(body, base):
     return out
 
 
+def level_asked(body, default):
+    """The brightness a calibration test is shown at, as the eye sees it (0.25, 0.5 or 1)."""
+    level = body.get("level", default)
+    if type(level) is not int or level not in TEST_LEVELS:
+        raise StudioError("Choose a test brightness of 25%, 50% or 100%.")
+    return level / 100.0
+
+
 def calibration_asked(c, body):
     """(white calibration or None, color balance) a request asks for on device c."""
     cal = white_of(c)
@@ -1643,23 +1652,24 @@ def white_settings(body=None):
         return dict(frame_rates(), map=map_mark())
 
 
-def white_test_block(c, cal, bal=None):
-    """Runs of five lights, by turns the white LED alone at half and the same white made from red, green and blue:
-    calibrated well, the two look alike."""
+def white_test_block(c, cal, bal=None, level=0.5):
+    """Runs of five lights, by turns the white LED alone at level (as the eye sees it, half unless told) and the same
+    white made from red, green and blue: calibrated well, the two look alike. At full, a white LED brighter than red,
+    green and blue together cannot be matched by them."""
     wc, curves = white_light(cal), balance_curves(bal)
-    half = 0.5 ** 2.5                                           # half as bright as the eye sees it
-    made = [min(255, int(v * half * level_gain(cv, (v * half) ** 0.4) * 255.0)) for v, cv in zip(wc, curves)]
-    alone, mixed = bytes([int(half * 255.0), 0, 0, 0]), bytes([0] + made)
+    part = level ** 2.5
+    made = [min(255, int(v * part * level_gain(cv, (v * part) ** 0.4) * 255.0)) for v, cv in zip(wc, curves)]
+    alone, mixed = bytes([int(part * 255.0), 0, 0, 0]), bytes([0] + made)
     return b"".join(alone if (i // 5) % 2 == 0 else mixed for i in range(c.leds))
 
 
-def color_test_block(c, color, cal, bal):
-    """The whole device in one color, as an effect would show it with this calibration."""
+def color_test_block(c, color, cal, bal, level=1.0):
+    """The whole device in one color at level (as the eye sees it), as an effect would show it with this calibration."""
     if not isinstance(color, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
         raise StudioError("Choose a test color.")
     v = int(color[1:], 16)
     mix = device_mixer(c, cal or {"on": False}, bal, force=True)
-    return mix(((v >> 16) & 255, (v >> 8) & 255, v & 255, 0)) * c.leds
+    return mix(tuple(int(x * level + 0.5) for x in ((v >> 16) & 255, (v >> 8) & 255, v & 255)) + (0,)) * c.leds
 
 
 def white_test(body):
@@ -1686,11 +1696,11 @@ def white_test(body):
         if body.get("mode", "white") == "color":
             # Red, green and blue alone, without the white LED: it is their balance being chosen (a white or pastel
             # would otherwise be shown mostly by the white LED). The white LED is compared with them in mode "white".
-            block = color_test_block(c, body.get("color"), None, bal)
+            block = color_test_block(c, body.get("color"), None, bal, level_asked(body, 100))
         elif cal is None:
             raise StudioError("This device has no white LED.")
         else:
-            block = white_test_block(c, cal, bal)
+            block = white_test_block(c, cal, bal, level_asked(body, 50))
         if active and active["owner"] == owner:
             active["block"] = block
             active["until"] = time.monotonic() + LOCATOR_SECONDS

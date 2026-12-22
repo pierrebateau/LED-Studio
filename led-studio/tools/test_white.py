@@ -227,6 +227,7 @@ class White(unittest.TestCase):
                 old = bytes(int((v / 255.0) ** 2.5 * gains[0] * 255.0) for v in range(256))
                 self.assertEqual(bytes(self.e.balance_mixer(self.c, bal or self.e.BALANCE_DEFAULT)((v, 0, 0, 0))[1] for v in range(256)), old)
         self.assertEqual(bytes(self.e.balance_mixer(self.c, self.e.BALANCE_DEFAULT)((0, 0, v, 0))[3] for v in range(256)), self.e.GAMMA)
+        self.assertEqual(self.e.white_test_block(self.c, self.e.WHITE_DEFAULT), self.e.white_test_block(self.c, self.e.WHITE_DEFAULT, None, 0.5))
 
     def test_dim_balance_follows_a_curve_per_color(self):
         self.calibrate(on=False, blue=0.8, dim=dict(blue=0.5))
@@ -253,6 +254,26 @@ class White(unittest.TestCase):
         self.assertEqual(self.split(64, 0, 0, 0)[1], int(quarter * 255))
         sent = [self.split(v, 0, 0, 0)[1] for v in range(0, 256, 5)]
         self.assertEqual(sent, sorted(sent))
+
+    def test_test_level(self):
+        self.e.start_locator = Mock()
+        show = lambda **body: (self.e.white_test(dict(dict(action="show", owner="calibrate-3", target=self.target), **body)),
+                               self.e.start_locator.call_args.args[2])[1]
+        self.assertEqual(show(mode="color", color="#ff00ff"), show(mode="color", color="#ff00ff", level=100))
+        quarter = show(mode="color", color="#ff00ff", level=25)
+        self.assertEqual(tuple(quarter[:4]), (0, self.e.GAMMA[64], 0, self.e.GAMMA[64]))
+        quarter = show(mode="color", color="#ff00ff", level=25, blue=0.9, dim=dict(blue=0.5))
+        self.assertEqual(quarter[3], int((64 / 255.0) ** 2.5 * self.e.level_gain(
+            self.e.balance_curves(dict(self.e.BALANCE_DEFAULT, blue=0.9, dim=dict(self.e.BALANCE_DEFAULT, blue=0.5)))[2], 64 / 255.0) * 255))
+        self.assertEqual(show(), self.e.white_test_block(self.c, self.e.WHITE_DEFAULT))           # the white test: half unless told
+        self.assertEqual(show(level=50), show())
+        full = show(level=100)
+        self.assertEqual(full[0], 255)
+        self.assertEqual(full[20:24], bytes([0, 255]) + bytes(int(v * 255.0) for v in self.e.white_light(self.e.WHITE_DEFAULT)[1:]))
+        self.assertEqual(show(level=25)[0], int(0.25 ** 2.5 * 255))
+        for bad in [30, 0, "50", 0.5, True, None]:
+            with self.assertRaisesRegex(self.e.StudioError, "test brightness", msg=bad):
+                show(mode="color", color="#ffffff", level=bad)
 
     @unittest.skipUnless(shutil.which("node"), "needs node")
     def test_effect_wizard_sums_are_the_same(self):
