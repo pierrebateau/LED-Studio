@@ -14,6 +14,10 @@
 - Every color now shows its **hex code** and the **R, G, B and W values sent to the lights**, calibrated for your white LED. Type either to choose a color.
 - A new row of **Hue colors**: the whites of the Hue light recipes (Nightlight to Energize, in kelvin) and popular Hue colors.
 
+### New effects
+
+- **146 Hue scenes** in the new **Hue scenes** category, made from the colors of the Philips Hue scene gallery (from the palettes collected by [hass-scene_presets](https://github.com/Hypfer/hass-scene_presets)). Each group moves its own way: slow flowing color for Cozy and Peaceful, misty night skies with stars for Serenity, lively color for Party vibes, twinkling bulbs for Winter holidays, and the Hue whites as steady white light.
+
 ## LED Studio v1.392 BETA8
 
 ### Performance and playback

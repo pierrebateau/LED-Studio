@@ -1,0 +1,6 @@
+// Under the tree
+// Made with the Effect Wizard in LED Studio. Open it there to change it.
+// After the Hue scene "Under the tree" (Winter holidays): #ff321c #4fffa3 #0fff52 #ffc437 #ff996b
+var composition = {"name":"Under the tree","shape":"cone","seconds":30,"base":"#000000","layers":[{"type":"bulbs","start":0,"end":1,"fade":0.04,"opacity":1.0,"blend":"normal","colors":{"a":"#ff321c","b":"#4fffa3","c":"#0fff52","d":"#ffc437"},"p":{"every":1,"twinkle":4,"speed":3,"march":false}},{"type":"sparkle","start":0,"end":1,"fade":0.04,"opacity":0.7,"blend":"add","colors":{"a":"#ff996b","b":"#ffffff"},"p":{"amount":3,"speed":4,"sharp":6}}]};
+var settings = Compose.settings(composition);
+var createAnimation = function (settings) { return Compose.animation(composition, settings); };
