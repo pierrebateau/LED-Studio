@@ -13,6 +13,7 @@
 // layer can then go on everything or only on chosen sets (L.only), and can be one picture across the room or its
 // own copy on each set (L.per), with each set starting a little after the one before (L.gap).
 
+import { toLamp, fromLamp, HEX as RGBW_HEX } from './rgbw.js';
 import { TreeViewer } from './viewer.js';
 import { loadRoom, partsFor, sliceOf, deviceData, showRoom } from './room.js';
 import { okToLoad } from './builder.js';
@@ -42,6 +43,12 @@ function targeting(L, out) {
 }
 const DRAFT = 'led-wizard-draft';
 const SWATCHES = ['#ff0014', '#ff7a00', '#ffc21a', '#fff4ec', '#ffffff', '#00c040', '#00d0c8', '#0a5cff', '#7a2cff', '#ff2aa0', '#000000'];
+// Colors often used with Hue lights: the white of each of the Hue app's light recipes, by its temperature, and
+// well-liked colors (names only to help choose; no part of the effect).
+const HUE_WHITES = [[2000, 'Nightlight'], [2200, 'Relax'], [2700, 'Dimmed'], [2900, 'Read'], [4300, 'Concentrate'], [6500, 'Energize']];
+const HUE_COLORS = [['#ffb000', 'Amber'], ['#ff7f24', 'Warm orange'], ['#ff4520', 'Sunset red'], ['#ff8fb0', 'Soft pink'],
+  ['#ff2ad4', 'Magenta'], ['#b49cff', 'Lavender'], ['#8a3cff', 'Purple'], ['#2a3cff', 'Deep blue'], ['#4aa8ff', 'Sky blue'],
+  ['#20d8c0', 'Turquoise'], ['#6cffb0', 'Mint'], ['#b8ff2a', 'Lime']];
 // White is chosen by its color temperature, on a scale in kelvin (the "W" beside the swatches): see kelvin in
 // runtime/Compose.js, which also says what lights with a white LED of their own do with it.
 const MIN_LENGTH = 0.02;
@@ -523,12 +530,15 @@ export function createWizard(host) {
   function colorField(label, value, onChange) {
     const input = el('input', { type: 'color', value });
     input.setAttribute('aria-label', label);
+    const cal = host.whiteLed ? host.whiteLed() : null;      // the white LED's calibration, if these lights have one
+    // Every change goes through here, so that the codes below always show the color chosen.
+    const changed = (c, done) => { sync(c); onChange(c, done); };
     const row = el('div', { className: 'wz-swatches' });
     for (const c of SWATCHES) {
       const b = el('button', { type: 'button', title: c });
       b.style.background = c;
       b.setAttribute('aria-label', label + ' ' + c);
-      b.addEventListener('click', () => { input.value = c; onChange(c, true); });
+      b.addEventListener('click', () => { input.value = c; showWhite(0); changed(c, true); });
       row.append(b);
     }
     // White, on a scale of its own: "W" brings the scale up (at the white the color already is, or at 3000 K).
@@ -544,7 +554,7 @@ export function createWizard(host) {
       white.classList.toggle('on', !!k);
       if (k) { scale.value = k; said.textContent = `${k} K`; }
     };
-    const setWhite = (k, done) => { const c = Compose.kelvin(k); input.value = c; said.textContent = `${k} K`; onChange(c, done); };
+    const setWhite = (k, done) => { const c = Compose.kelvin(k); input.value = c; said.textContent = `${k} K`; changed(c, done); };
     white.addEventListener('click', () => {
       const k = Compose.kelvinOf(input.value) || 3000;
       showWhite(k);
@@ -554,11 +564,78 @@ export function createWizard(host) {
     scale.addEventListener('input', () => setWhite(Number(scale.value), false));
     scale.addEventListener('change', () => setWhite(Number(scale.value), true));
     row.append(white);
-    for (const b of row.querySelectorAll('button:not(.warm)')) { b.addEventListener('click', () => showWhite(0)); }
-    input.addEventListener('input', () => showWhite(0));
+
+    // Colors often used with Hue lights: the whites of the Hue app's light recipes, by their temperature (so a white
+    // LED shows them), and well-liked colors.
+    const hueRow = el('div', { className: 'wz-swatches wz-hue' }, el('span', { className: 'wz-swatch-label', textContent: 'Hue' }));
+    for (const [k, name] of HUE_WHITES) {
+      const b = el('button', { type: 'button', className: 'hue-white', title: `${name} · ${k} K` });
+      b.style.background = Compose.kelvin(k);
+      b.setAttribute('aria-label', `${label} ${name}, ${k} K`);
+      b.addEventListener('click', () => { showWhite(k); setWhite(k, true); });
+      hueRow.append(b);
+    }
+    for (const [c, name] of HUE_COLORS) {
+      const b = el('button', { type: 'button', title: `${name} · ${c}` });
+      b.style.background = c;
+      b.setAttribute('aria-label', `${label} ${name}`);
+      b.addEventListener('click', () => { input.value = c; showWhite(0); changed(c, true); });
+      hueRow.append(b);
+    }
+
+    // The codes: the color as hex, and what the lights are sent for it (with a white LED: as it is calibrated).
+    const hex = el('input', { type: 'text', className: 'wz-hex', maxLength: 7, spellcheck: false, autocomplete: 'off' });
+    hex.setAttribute('aria-label', label + ', hex code');
+    const lamp = ['R', 'G', 'B', 'W'].map((ch) => {
+      const n = el('input', { type: 'number', min: 0, max: 255, step: 1, className: 'wz-chan' });
+      n.setAttribute('aria-label', `${label}, ${ch} sent to the lights`);
+      return n;
+    });
+    const withWhite = !!(cal && cal.on);
+    lamp[3].disabled = !withWhite;
+    const note = el('small', { className: 'wz-code-note' });
+    const tip = withWhite
+      ? `What ${cal.name} is sent at full brightness, its white LED calibrated at ${cal.kelvin} K. Type values to choose the color they give.`
+      : 'What the lights are sent at full brightness. These lights have no white LED in use: W stays 0.';
+    function sync(c, keepNote) {
+      if (document.activeElement !== hex) { hex.value = c; }
+      toLamp(c, cal).forEach((v, i) => { lamp[i].value = v; });
+      if (!keepNote) { note.textContent = ''; }
+    }
+    function choose(c, text) {
+      input.value = c;
+      showWhite(Compose.kelvinOf(c));
+      hex.value = c;
+      changed(c, true);
+      if (text) { note.textContent = text; }
+    }
+    hex.addEventListener('change', () => {
+      const v = hex.value.trim();
+      if (!RGBW_HEX.test(v)) { note.textContent = 'Type a hex code such as #ffb16e.'; hex.value = input.value; return; }
+      choose(('#' + v.replace('#', '')).toLowerCase());
+    });
+    hex.addEventListener('keydown', (e) => { if (e.key === 'Enter') { hex.blur(); } });
+    for (const n of lamp) {
+      n.addEventListener('change', () => {
+        const typed = lamp.map(x => Math.max(0, Math.min(255, Math.round(Number(x.value) || 0))));
+        if (!withWhite) { typed[3] = 0; }
+        const got = fromLamp(typed, cal);
+        const sent = toLamp(got.hex, cal);
+        choose(got.hex, got.dimmed ? 'Too bright for one color: dimmed to fit.'
+          : sent.some((v, i) => Math.abs(v - typed[i]) > 1) ? 'The same color, as the lights are sent it.' : '');
+        sync(got.hex, true);
+      });
+    }
+    const codes = el('div', { className: 'wz-codes', title: tip },
+      el('label', null, el('span', { textContent: 'Hex' }), hex),
+      el('div', { className: 'wz-lamp' }, el('span', { textContent: withWhite ? 'To the lights' : 'To the lights (no white LED)' }),
+        ...lamp.map((n, i) => el('label', null, el('i', { textContent: 'RGBW'[i] }), n))));
+
     showWhite(Compose.kelvinOf(value));
-    input.addEventListener('input', () => onChange(input.value, false));
-    return el('div', { className: 'wz-field' }, el('div', { className: 'setting-head' }, el('span', { textContent: label }), input), row, whiteRow);
+    input.addEventListener('input', () => { showWhite(0); changed(input.value, false); });
+    sync(value);
+    return el('div', { className: 'wz-field' }, el('div', { className: 'setting-head' }, el('span', { textContent: label }), input),
+      row, hueRow, whiteRow, codes, note);
   }
   function sliderField(label, min, max, stepBy, value, show, onChange) {
     const out = el('output', { textContent: show(value) });

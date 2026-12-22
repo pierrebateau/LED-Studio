@@ -9,6 +9,11 @@
 - Switch the white LED off for a device in Studio or in the device settings on your phone to go back to the previous behavior.
 - **Balance the colors of each Twinkly controller** (RGB and RGBW): purple that looks blue, or orange that looks yellow, is fixed by lowering blue or green. The lights show a test color next to the same color on screen while you move the red, green and blue sliders.
 
+### Effect Wizard
+
+- Every color now shows its **hex code** and the **R, G, B and W values sent to the lights**, calibrated for your white LED. Type either to choose a color.
+- A new row of **Hue colors**: the whites of the Hue light recipes (Nightlight to Energize, in kelvin) and popular Hue colors.
+
 ## LED Studio v1.392 BETA8
 
 ### Performance and playback
