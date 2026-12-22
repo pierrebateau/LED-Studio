@@ -1649,6 +1649,7 @@ def white_settings(body=None):
                         c.name, *(round(bal[k] * 100) for k in CHANNELS),
                         "; when dim red %d%%, green %d%%, blue %d%%" % tuple(round(bal["dim"][k] * 100) for k in CHANNELS)
                         if "dim" in bal else ""))
+                redraw_soon()                       # (the designs with kept frames are made again here, not in LED Studio)
         return dict(frame_rates(), map=map_mark())
 
 
@@ -2755,10 +2756,12 @@ def needs_render_mark(script):
     return False
 
 
-def map_mark(camera=False):
+def map_mark(camera=False, calibration=True):
     """A fingerprint of the inputs to a drawing, including the rate of the shared frames. The height the map is drawn at
     ("tall") is no part of it, so that choosing another Height does not call for every design to be drawn again
-    (a design is colors for each light; only its small picture depends on the height: see layout_tall)."""
+    (a design is colors for each light; only its small picture depends on the height: see layout_tall).
+    calibration=False leaves out the white LED and color balance: what LED Studio itself draws does not depend on
+    them, only how the server turns those colors into each device's bytes (see shape_mark)."""
     try:
         with open(LAYOUT, "rb") as f:
             raw = f.read()
@@ -2779,13 +2782,18 @@ def map_mark(camera=False):
             fps = render_fps()
             if fps:
                 layout["playbackFps"] = fps
-            white = white_mark()
+            white = white_mark() if calibration else ""
             if white:                                       # (so a scene with no white LED keeps the mark it had)
                 layout["white"] = white
             raw = json.dumps(layout, sort_keys=True, separators=(",", ":")).encode("utf-8")
     except ValueError:
         pass
     return hashlib.sha1(raw).hexdigest()[:16]
+
+
+def shape_mark():
+    """The map mark without the calibration: designs drawn for the same shape can be made again by the server alone."""
+    return map_mark(calibration=False)
 
 
 def legacy_map_marks(here):
@@ -2989,7 +2997,11 @@ def install_design(files, finish=None, archive=None):
                 pass
 
 
-def save_design(uid, query, raw, expected=None, assets=None, room=None, redraw_by=None, outline=False, sync=None):
+def save_design(uid, query, raw, expected=None, assets=None, room=None, redraw_by=None, outline=False, sync=None,
+                studio=None):
+    """Stores a design's frames (raw: each device's own bytes) and what goes with it. studio is LED Studio's own
+    frames for it, packed by pack_studio_frames, kept so the server can make the bytes again for a new calibration
+    (see redraw_for_calibration); a design saved without them is drawn again by LED Studio, as before."""
     name = (query.get("name") or ["Design"])[0][:60]
     try:
         fps, frames = float(query["fps"][0]), int(query["frames"][0])
@@ -3040,9 +3052,21 @@ def save_design(uid, query, raw, expected=None, assets=None, room=None, redraw_b
                 meta["liveFps"] = rate
             if outline:
                 meta["outlineRenderer"] = OUTLINE_RENDERER
-        install_design([(frames_at, raw), *(assets or []), (about_at, json.dumps(meta).encode())])
+        files = [(frames_at, raw), *(assets or [])]
+        if studio is not None:
+            # (for the shape the design was drawn for: the map mark asked for is the one in force here, see check_map)
+            meta["raw"] = {"shape": shape_mark(), "size": len(studio), "sum": hashlib.sha1(studio).hexdigest()[:16]}
+            files.append((studio_frames_path(uid), studio))
+        install_design(files + [(about_at, json.dumps(meta).encode())])
+        if studio is None:
+            # Kept frames of an earlier version would no longer match these bytes (and are not used without "raw").
+            try:
+                os.remove(studio_frames_path(uid))
+            except OSError:
+                pass
         REDRAW["failed"].pop(uid, None)
         REDRAW["held"].pop(uid, None)
+        RESPLIT["failed"].pop(uid, None)
         # Automatic redraws can replace a playing loop without re-authenticating
         # the lights or restarting a playlist for every frame-rate change.
         if redraw_by:
@@ -3130,20 +3154,27 @@ def playing_revision(uid):
 def get_state(redraw_only=False):
     # a design can be edited from the page when its script was sent along with it
     sorted_into = SCENE["categories"]()             # noqa: F821  the categories made in LED Studio, and what is in each
-    here, rate = map_mark(), render_fps()
+    here, rate, shape = map_mark(), render_fps(), shape_mark()
     designs = library_designs(include_stale=True)
+    # (one out of date only for a new calibration is not old: the server draws it again itself)
+    by_server = {m["id"] for m in designs if server_redraws(m, here, shape, rate)}
     unavailable = {m["id"] for m in designs if m.get("_needsFrames")}
     effects = [{"id": m["id"], "name": m.get("name") or "Design", "preview": preview_version(m["id"]), "library": True,
                 "room": m.get("room") is True,
                 "editable": os.path.exists(os.path.join(LIBRARY, m["id"] + ".js")),
-                "old": m["id"] in unavailable or needs_redraw(m, here, rate),
+                "old": (m["id"] in unavailable or needs_redraw(m, here, rate)) and m["id"] not in by_server,
                 "skip": REDRAW["failed"].get(m["id"]) == here,                   # ... and a page could not draw it again (redraw_claim)
                 "cats": sorted_into["effects"].get(m.get("name") or "", [])}
                for m in designs]
+    first = redraw_first() if any(e["old"] for e in effects) else ()
     for effect, meta in zip(effects, designs):
         if effect["old"]:
             effect["generation"] = design_generation(effect["id"])
             effect["room"] = room_design(effect["id"], meta)
+            if effect["id"] in first:
+                effect["first"] = True              # (a page draws these again before the others)
+    if by_server:
+        redraw_soon()
     stale = sum(e["old"] for e in effects)
     if redraw_only:
         # A phone that mapped another scene needs its designs, without polling its controllers.
@@ -3914,7 +3945,7 @@ def backup_snapshot(folder):
     # explicitly so a damaged ZIP with a missing movie is never mistaken for it.
     for name in list(files):
         stem = name[:-5]
-        if not name.startswith("library/") or not name.endswith(".json") or stem + ".js" not in files:
+        if not name.startswith("library/") or not name.endswith(".json"):
             continue
         try:
             with open(files[name], encoding="utf-8") as f:
@@ -3922,6 +3953,12 @@ def backup_snapshot(folder):
         except ValueError:
             continue
         if not isinstance(meta, dict):
+            continue
+        if "raw" in meta:
+            # LED Studio's own frames stay out of a backup (they can be as large as the design): say none are kept.
+            meta.pop("raw")
+            files[name] = json.dumps(meta).encode()
+        if stem + ".js" not in files:
             continue
         if meta.get("sourceOnly") is True:
             # A restore over a newer recording leaves those old bytes unused.
@@ -4029,6 +4066,7 @@ def restore_backup(raw, warnings=None):
                 meta["members"] = []
             if "members" not in meta:
                 bind_legacy(meta, marks, here)
+            meta.pop("raw", None)                   # (frames kept here belong to the design being replaced)
             files.append(("library/" + uid + ".json", json.dumps(meta).encode()))
         playing, scenes, seconds = STREAMER.current, STREAMER.playlist, STREAMER.seconds
         staged = []
@@ -4057,6 +4095,11 @@ def restore_backup(raw, warnings=None):
             for uid in metadata:
                 REDRAW["held"].pop(uid, None)
                 REDRAW["failed"].pop(uid, None)
+                RESPLIT["failed"].pop(uid, None)
+                try:
+                    os.remove(studio_frames_path(uid))
+                except OSError:
+                    pass
         STREAMER.stop()
         with STEPPING["lock"]:
             if STEPPING["ip"]:
@@ -4550,13 +4593,176 @@ def design_id(name):
     return "%s-%s-%s-%s-%s" % (h[:8], h[8:12], h[12:16], h[16:20], h[20:32])
 
 
+# ---------- drawing designs again for a new calibration, here on the server ----------
+# Each design keeps the frames LED Studio drew for it: the colors as the eye should see them, before split_frames
+# turned them into each device's own bytes. They are packed small (zlib) in <id>.raw beside its .bin. The white LED
+# and color balance (white_settings) change only how those colors become bytes, not the colors, so after a change of
+# calibration the server makes the new bytes itself, in the background, one design at a time: LED Studio and the
+# phones need not draw every design again. A design whose map, devices or frame rate changed still needs LED Studio,
+# and so does one saved before frames were kept, or whose kept frames cannot be read.
+
+RESPLIT = {"lock": threading.Lock(), "thread": None, "again": False,
+           "failed": {}}          # design -> the map mark its kept frames could not be used for
+RESPLIT_BY = "server"             # how the server signs its claim on a design (redraw_claim), so pages leave it alone
+STUDIO_FRAMES_LEVEL = 6           # zlib level: Studio frames are mostly runs of the same few colors
+
+
+def studio_frames_path(uid):
+    return os.path.join(LIBRARY, uid + ".raw")
+
+
+def pack_studio_frames(raw):
+    """LED Studio's frames (red, green, blue, white per light, as the eye should see them), packed to keep."""
+    return zlib.compress(raw, STUDIO_FRAMES_LEVEL)
+
+
+def unpack_studio_frames(meta):
+    """The kept frames of a design, checked against what its description says was kept. ValueError if unusable."""
+    kept = meta.get("raw")
+    if not isinstance(kept, dict) or type(kept.get("size")) is not int:
+        raise ValueError("no frames kept")
+    with open(studio_frames_path(meta["id"]), "rb") as f:
+        packed = f.read(MAX_FRAMES + 1)
+    if len(packed) != kept["size"] or hashlib.sha1(packed).hexdigest()[:16] != kept.get("sum"):
+        raise ValueError("the kept frames belong to another version")
+    unpack = zlib.decompressobj()
+    raw = unpack.decompress(packed, MAX_FRAMES + 1)
+    if not unpack.eof or unpack.unconsumed_tail or len(raw) > MAX_FRAMES:
+        raise ValueError("the kept frames are damaged")
+    return raw
+
+
+def server_redraws(meta, here, shape, rate):
+    """True for a design that is out of date only because the calibration changed, and whose kept frames were drawn
+    for the shape the lights have now: the server draws it again by itself (redraw_for_calibration). Pages treat it
+    as up to date. Cheap enough for every status poll; the kept frames themselves are checked when they are used."""
+    kept = meta.get("raw")
+    if (not here or not shape or not isinstance(kept, dict) or kept.get("shape") != shape
+            or (meta.get("map") == here and not meta.get("_needsFrames"))
+            or RESPLIT["failed"].get(meta.get("id")) == here):
+        return False
+    try:
+        if os.path.getsize(studio_frames_path(meta["id"])) != kept.get("size"):
+            return False
+    except (OSError, KeyError, TypeError):
+        return False
+    rest = dict(meta, map=here)                  # anything else out of date (an older renderer, say) needs LED Studio
+    rest.pop("_needsFrames", None)
+    return not needs_redraw(rest, here, rate)
+
+
+def redraw_first():
+    """The designs worth drawing again before the others: favorites, and those in a playlist or a timer."""
+    memory = recall()
+    first = {i for i in memory.get("favorites", []) if isinstance(i, str)}
+    playlist = memory.get("playlist")
+    if isinstance(playlist, dict) and isinstance(playlist.get("ids"), list):
+        first.update(i for i in playlist["ids"] if isinstance(i, str))
+    first.update(e["what"].upper() for e in saved_schedule(memory.get("schedule", [])) if DESIGN_ID.fullmatch(e["what"]))
+    try:
+        for p in SCENE["playlists"]():                  # noqa: F821  every named playlist, whatever it follows
+            first.update(i for i in p.get("ids") or [] if isinstance(i, str))
+    except Exception:       # (a damaged playlists file only changes the order designs are drawn in)
+        pass
+    return first
+
+
+def redraw_for_calibration(uid, here, shape):
+    """Makes a design's bytes again from its kept frames, for the calibration of map mark here. The new bytes are
+    put in place whole, as save_design does, and a design that is playing goes on with them at once. False if it
+    was not done (another page has it, it changed meanwhile, or its kept frames could not be used)."""
+    generation = design_generation(uid)
+    if not redraw_claim({"id": uid, "by": RESPLIT_BY, "generation": generation})["ok"]:
+        return False
+    try:
+        try:
+            with open(os.path.join(LIBRARY, uid + ".json"), encoding="utf-8") as f:
+                meta = json.load(f)
+            if meta.get("id") != uid or meta["raw"].get("shape") != shape:
+                raise ValueError("drawn for another shape")
+            # (split outside the locks: playback and other pages carry on meanwhile)
+            blocks, frames = split_frames(unpack_studio_frames(meta))
+            if frames != int(meta["frames"]):
+                raise ValueError("the kept frames are another length")
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, zlib.error, StudioError) as err:
+            with MEMORY_LOCK:
+                RESPLIT["failed"][uid] = here
+            note("Design %s will be drawn again by LED Studio: %s" % (uid, err), detail=True)
+            return False
+        with DESIGN_LOCK, ACTION:
+            held = REDRAW["held"].get(uid)
+            # The calibration, the map and the design must still be the ones the bytes were made for.
+            if (map_mark() != here or design_generation(uid) != generation or not SCENE.get("alive", True)  # noqa: F821
+                    or not held or held[0] != RESPLIT_BY):
+                return False
+            meta.update(map=here, members=[member_key(c) for c in CONTROLLERS])
+            install_design([(os.path.join(LIBRARY, uid + ".bin"), b"".join(blocks)),
+                            (os.path.join(LIBRARY, uid + ".json"), json.dumps(meta).encode())])
+            REDRAW["failed"].pop(uid, None)
+            STREAMER.refresh_frames(uid)            # (the feed swaps the whole design at once, never half of it)
+        return True
+    finally:
+        with MEMORY_LOCK:
+            held = REDRAW["held"].get(uid)
+            if held and held[0] == RESPLIT_BY:
+                REDRAW["held"].pop(uid, None)
+
+
+def redraw_all_for_calibration():
+    """One pass over the library: the playing design first, then favorites and designs in playlists or timers, then
+    the rest. Stops when the calibration or map changes again (the next pass takes over). Returns how many were done."""
+    here, shape, rate = map_mark(), shape_mark(), render_fps()
+    if not here or not CONTROLLERS:
+        return 0
+    todo = [m for m in library_designs(include_stale=True) if server_redraws(m, here, shape, rate)]
+    if not todo:
+        return 0
+    first, playing = redraw_first(), STREAMER.current
+    todo.sort(key=lambda m: (m["id"] != playing, m["id"] not in first))
+    done = 0
+    for meta in todo:
+        if not SCENE.get("alive", True) or map_mark() != here:      # noqa: F821
+            break
+        done += redraw_for_calibration(meta["id"], here, shape)
+        time.sleep(0.01)                            # (a breath for the feed between designs, on a small computer)
+    if done:
+        note("Drew %d design%s again for the new calibration" % (done, "" if done == 1 else "s"))
+    return done
+
+
+def redraw_soon():
+    """Starts redraw_all_for_calibration in the background, or has the one running make another pass after it."""
+    with RESPLIT["lock"]:
+        if RESPLIT["thread"] is not None:
+            RESPLIT["again"] = True
+            return
+        RESPLIT["again"] = False
+        RESPLIT["thread"] = threading.Thread(target=_redraw_run, daemon=True)
+        RESPLIT["thread"].start()
+
+
+def _redraw_run():
+    while True:
+        try:
+            redraw_all_for_calibration()
+        except Exception as err:            # (never leave the work marked as running)
+            note("Could not draw the designs again for the new calibration (%s)" % err.__class__.__name__)
+        with RESPLIT["lock"]:
+            if not RESPLIT["again"] or not SCENE.get("alive", True):        # noqa: F821
+                RESPLIT["thread"] = None
+                return
+            RESPLIT["again"] = False
+
+
 def studio_publish_status():
     """For every effect saved in LED Studio: is it on this scene's mobile view, and made from the script as it is now?
     LED Studio uses this to put effects on the mobile view by itself. 'ok', 'changed' (the script has been edited
-    since) or 'missing'."""
+    since) or 'missing'. A design out of date only for a new calibration is 'ok': the server draws it again itself
+    (redraw_for_calibration). "playing" and "first" (a favorite, or in a playlist or timer) say what to draw first."""
     out, fits = [], {m["id"]: m for m in library_designs(include_stale=True)}
     here, everywhere, included = map_mark(), None, in_room()
-    rate, whole_rate = render_fps(), None
+    rate, whole_rate, shape = render_fps(), None, shape_mark()
+    by_server = {uid for uid, m in fits.items() if server_redraws(m, here, shape, rate)}
     for file in sorted(os.listdir(MY_EFFECTS)) if os.path.isdir(MY_EFFECTS) else []:
         if not file.endswith(".js") or not EFFECT_NAME.match(file[:-3]):
             continue
@@ -4574,7 +4780,7 @@ def studio_publish_status():
                     script = b.read()
                     state = "ok" if script_bytes(a.read()) == script_bytes(script) else "changed"
                 edited = state == "changed"             # the effect itself has been changed since this was drawn (not only the map)
-                if fits[uid].get("_needsFrames"):
+                if fits[uid].get("_needsFrames") and uid not in by_server:
                     state = "changed"
                 # Rebuild frames from an older renderer without treating the script as edited.
                 # The worker then keeps choices made on the phone, even on older designs.
@@ -4589,7 +4795,7 @@ def studio_publish_status():
                         everywhere = scene_mark() if everywhere is None else everywhere
                         if fits[uid].get("scene") != everywhere:
                             state = "changed"
-                    if fits[uid].get("map") != here or needs_redraw(fits[uid], here, rate):
+                    if (fits[uid].get("map") != here or needs_redraw(fits[uid], here, rate)) and uid not in by_server:
                         state = "changed"
             except OSError:
                 state = "changed"
@@ -4606,15 +4812,20 @@ def studio_publish_status():
     # "Save as new" on the phone makes a library copy with its own id and
     # settings, without installing a script in Studio's gallery.
     for uid, meta in fits.items():
-        if (not needs_redraw(meta, here, rate) or not mobile_copy(meta) or
+        if (not needs_redraw(meta, here, rate) or uid in by_server or not mobile_copy(meta) or
                 not os.path.isfile(os.path.join(LIBRARY, uid + ".js"))):
             continue
         out.append({"id": uid, "name": meta["name"], "mobile": True, "state": "changed",
                     "fps": meta.get("fps", 12), "liveSeconds": loop_seconds(meta, rate),
                     "generation": design_generation(uid), "settings": design_settings(uid)})
+    first = redraw_first() if any(entry["state"] != "ok" for entry in out) else ()
     for entry in out:
         if entry["id"] == STREAMER.current:
             entry["playing"] = True
+        if entry["id"] in first:
+            entry["first"] = True
+    if by_server:
+        redraw_soon()
     return out
 
 
@@ -4638,7 +4849,8 @@ def studio_remove_design(name):
     with DESIGN_LOCK, ACTION:
         REDRAW["held"].pop(uid, None)
         REDRAW["failed"].pop(uid, None)
-        for path in [os.path.join(LIBRARY, uid + ext) for ext in (".json", ".bin", ".js", ".settings")] + [os.path.join(PREVIEWS, uid + ".json")]:
+        RESPLIT["failed"].pop(uid, None)
+        for path in [os.path.join(LIBRARY, uid + ext) for ext in (".json", ".bin", ".js", ".settings", ".raw")] + [os.path.join(PREVIEWS, uid + ".json")]:
             try:
                 os.remove(path)
             except FileNotFoundError:
@@ -4656,7 +4868,8 @@ def studio_send_design(raw, name, fps, expected=None):
         raise StudioError("The lights have not been set up yet.")
     blocks, frames = split_frames(raw)
     uid = design_id(name)
-    problem = save_design(uid, {"name": [name], "fps": [repr(float(fps))], "frames": [str(frames)]}, b"".join(blocks), expected)
+    problem = save_design(uid, {"name": [name], "fps": [repr(float(fps))], "frames": [str(frames)]}, b"".join(blocks), expected,
+                          studio=pack_studio_frames(raw))
     if problem:
         raise StudioError(problem)
     return {"id": uid, "name": name, "frames": frames}
@@ -4712,7 +4925,7 @@ def publish_bundle(data, expected, room, studio, redraw_by=None, copy_only=False
               (os.path.join(LIBRARY, uid + ".js"), script),
               (os.path.join(LIBRARY, uid + ".settings"), settings)]
     problem = save_design(uid, query, b"".join(blocks), expected, assets, room, redraw_by,
-                          outline=needs_render_mark(script), sync=info.get("sync"))
+                          outline=needs_render_mark(script), sync=info.get("sync"), studio=pack_studio_frames(raw))
     if problem:
         raise StudioError(problem)
     return {"id": uid, "frames": frames}
@@ -7762,7 +7975,7 @@ def move_design(was, now):
     """A design on the mobile view goes on under another name. Its id comes from its name, so its files are moved
     to the new id and everything that points at the old id is pointed at the new one."""
     old, new = design_id(was), design_id(now)
-    kinds = [(LIBRARY, ext) for ext in (".bin", ".json", ".js", ".settings")] + [(PREVIEWS, ".json")]
+    kinds = [(LIBRARY, ext) for ext in (".bin", ".json", ".js", ".settings", ".raw")] + [(PREVIEWS, ".json")]
     moving = os.path.exists(os.path.join(LIBRARY, old + ".bin"))
     if os.path.exists(os.path.join(LIBRARY, new + ".bin")):
         if moving:
@@ -7826,6 +8039,7 @@ def start():
     tidy_renamed()
     tidy_deleted()
     adopt_marks()
+    redraw_soon()                                   # (a calibration changed just before the server last stopped)
     startup_devices = CONTROLLERS
 
     def recover(c):

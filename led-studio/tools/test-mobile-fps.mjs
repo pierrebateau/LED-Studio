@@ -26,7 +26,8 @@ const ed = { design, settings, scene: 'main', player: { p: {} }, anim: { fps: 12
 const redo = { pending: new Set(['other']), by: 'phone' };
 const entry = { editable: true, old: true };
 const effects = [{ ...entry, id: 'room', room: true }, { ...entry, id: 'second' },
-  { ...entry, id: 'playing', generation: 'old-generation' }, { ...entry, id: 'failed', skip: true }];
+  { ...entry, id: 'playing', generation: 'old-generation' }, { ...entry, id: 'failed', skip: true },
+  { ...entry, id: 'favorite', first: true }];
 const reply = (body, status = 200) => ({ ok: status === 200, status, json: async () => body });
 const messages = [];
 const phone = {
@@ -69,9 +70,10 @@ const page = runInNewContext([
 ].join('\n'), Object.assign(phone, { AbortController }));
 
 await page.redrawOld();
-assert.deepEqual(claimed.map(m => m.id), ['playing', 'second']);
+// What plays first, then a favorite or a design in a playlist or timer, then the rest.
+assert.deepEqual(claimed.map(m => m.id), ['playing', 'favorite', 'second']);
 assert.equal(claimed[0].generation, 'old-generation');
-assert.deepEqual(published, [['other', 15], ['other', 15]]);
+assert.deepEqual(published, [['other', 15], ['other', 15], ['other', 15]]);
 assert.ok(requests.every(m => m.liveFps === 15 && m.liveSeconds === 8 && m.overrides === settings));
 
 // Studio changed only the frame rate while the phone editor was open. Keep these
