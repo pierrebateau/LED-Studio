@@ -169,8 +169,8 @@ LIGHT_EFFECTS = [
         L("sparkle", ["#ffffff", K(5000)], {"amount": 7, "speed": 9, "sharp": 9}, 1, "add"),
         L("shimmer", [K(3500)], {"depth": 4, "speed": 8}, 0.3, "add")]),
     ("Opal", "soft pastel colors drifting into each other", 40, "#0a0608", [
-        L("prism", ["#ffb3d9", "#b3d1ff", "#c8ffd9"], {"palette": 1, "spread": 1, "flow": 5, "speed": 2, "pastel": 6}),
-        L("glows", ["#fff0c2", "#e6c8ff"], {"count": 6, "size": 7, "speed": 2}, 0.5)]),
+        L("prism", ["#ff5fa8", "#5f8cff", "#3fe0b0"], {"palette": 1, "spread": 1, "flow": 5, "speed": 2, "pastel": 1}),
+        L("glows", ["#ffa070", "#b070ff"], {"count": 6, "size": 7, "speed": 2}, 0.35)]),
     ("Prism", "every color, flowing slowly round the lights", 36, "#000000", [
         L("prism", ["#ff2aa0", "#2a5cff", "#2affc8"], {"palette": 0, "spread": 1, "flow": 6, "speed": 3, "pastel": 1})]),
     ("Underwater", "light playing on water, as in a pool or aquarium", 30, "#02101c", [
