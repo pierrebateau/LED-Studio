@@ -82,6 +82,10 @@ Effect Wizard takes the white LED to be. The way to the lights:
   `later` (and categories in `later_categories`) are put into their suggested category once on an existing install
   (`categories()` in server.py keeps track in `seeded`/`seeded_categories`), so one taken out later stays out. A new
   preset that should land in a category on existing installs must be added to `later`.
+- They are made by `tools/hue_effects.py` from `studio/hue-palettes.json` (Hue scene palettes from hass-scene_presets,
+  Apache-2.0): `--check` (default) compares with the committed files, `--write` writes them and the categories. Only
+  files that still have their `// After the Hue ...` line are written; one changed by hand (Fuchsia frost) is left
+  alone. The Effect Wizard's Hue palette picker (`studio/js/hue-palettes.js`) reads the same JSON.
 
 ## Rules
 
