@@ -9,6 +9,7 @@
 - Switch the white LED off for a device in Studio or in the device settings on your phone to go back to the previous behavior.
 - **Balance the colors of each Twinkly controller** (RGB and RGBW): purple that looks blue, or orange that looks yellow, is fixed by lowering blue or green. The lights show a test color next to the same color on screen while you move the red, green and blue sliders.
 - **Copy a calibration to other devices**: in the calibration, choose **Copy to other devices…** and tick the Twinkly controllers of this scene or other scenes that should get it. They get the color balance, and those with a white LED also its color, brightness and share. Whether each one uses its white LED stays as it was.
+- **Previews show your white LED** when its **White LED** tick is off: an effect's white then goes to the white LED alone, so the Studio, the Effect Wizard and the phone's pictures show it in the color and brightness it was calibrated to. With the tick on, the lights make every white as the warm white of 3000 K, as before. A scene's previews use its first RGBW controller.
 
 ### Effect Wizard
 

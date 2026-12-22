@@ -11,6 +11,7 @@ import { createShows } from './shows.js';
 import { qrSvg } from './qr.js';
 import { openExclusions } from './exclusions.js';
 import { openWhiteCalibration, saveWhite } from './white.js';
+import { whiteShown } from './rgbw.js';
 
 const VIEW_KEY = 'led-studio-view';       // the view options, remembered between visits
 try {
@@ -463,11 +464,11 @@ async function wholeCard(entry) {
     lo = Math.min(lo, y); hi = Math.max(hi, y);
   }
   const xy = raw.map((value) => +value.toFixed(3));              // across and up in the same unit: the painter fits it to the card
-  const bytes = new Uint8Array(frames * leds.length * 3);
+  const bytes = new Uint8Array(frames * leds.length * 3), [wr, wg, wb] = previewWhite();
   for (let f = 0, o = 0; f < frames; f++) {
     for (const i of leds) {
       const s = (f * stepFrame * n + i) * 4, w = a.data[s + 3];
-      bytes[o++] = Math.min(255, a.data[s] + w); bytes[o++] = Math.min(255, a.data[s + 1] + (w * 178 >> 8)); bytes[o++] = Math.min(255, a.data[s + 2] + (w * 111 >> 8));      // (the white LED is a warm white: #ffb16e at full, the white of 3000 K)
+      bytes[o++] = Math.min(255, a.data[s] + (w * wr >> 8)); bytes[o++] = Math.min(255, a.data[s + 1] + (w * wg >> 8)); bytes[o++] = Math.min(255, a.data[s + 2] + (w * wb >> 8));      // (the white LED: see previewWhite)
     }
   }
   return { fps: +(a.fps / stepFrame).toFixed(3), frames, count: leds.length, xy, bytes, seconds: a.frameCount / a.fps, whole: true };
@@ -2863,6 +2864,14 @@ function treeFollow() {
   session.sendTimer = setTimeout(() => sendPreview(session, a), 350);
 }
 
+// How the screen shows a frame's white (W) for a scene: [r, g, b] in 256ths (see whiteShown in rgbw.js). The warm
+// white of 3000 K, unless the scene's first four-color device has its white LED switched off for mixing: then W is
+// its white LED alone, in the color it was calibrated to. One white for the whole scene, even if its devices differ.
+function previewWhite(sceneId) {
+  const s = scenes.list.find(x => x.id === (sceneId || state.sceneId));
+  return whiteShown(s?.frameRates?.devices.find(row => row.white)?.white);
+}
+
 // A small moving picture of an effect: a few hundred LEDs seen from the front. Used for the cards on the
 // My effects page, the Effect Wizard's starting points and the mobile view.
 function previewOf(a, coords, sceneId, layout) {
@@ -2870,12 +2879,12 @@ function previewOf(a, coords, sceneId, layout) {
   const n = a.ledCount;
   const { leds, xy, seen } = thumbDots(c, n, sceneShape(c, own ? own.strings : null, own ? own.tall : undefined));
   const stepFrame = Math.max(1, Math.ceil(a.frameCount / 120)), frames = Math.ceil(a.frameCount / stepFrame);
-  const rgbBytes = new Uint8Array(frames * leds.length * 3);
+  const rgbBytes = new Uint8Array(frames * leds.length * 3), [wr, wg, wb] = previewWhite(sceneId);
   for (let f = 0, o = 0; f < frames; f++) {
     const base = f * stepFrame * n * 4;
     for (let q = 0; q < leds.length; q++) {
       const s = base + leds[q] * 4, w = a.data[s + 3], vis = seen[q];
-      rgbBytes[o++] = Math.min(255, a.data[s] + w) * vis; rgbBytes[o++] = Math.min(255, a.data[s + 1] + (w * 178 >> 8)) * vis; rgbBytes[o++] = Math.min(255, a.data[s + 2] + (w * 111 >> 8)) * vis;
+      rgbBytes[o++] = Math.min(255, a.data[s] + (w * wr >> 8)) * vis; rgbBytes[o++] = Math.min(255, a.data[s + 1] + (w * wg >> 8)) * vis; rgbBytes[o++] = Math.min(255, a.data[s + 2] + (w * wb >> 8)) * vis;
     }
   }
   return { fps: +(a.fps / stepFrame).toFixed(3), frames, count: leds.length, xy, bytes: rgbBytes };
@@ -2884,10 +2893,10 @@ function previewOf(a, coords, sceneId, layout) {
 // ---------- playback ----------
 
 function showFrame(f) {
-  const a = state.anim, n = a.ledCount, d = a.data, base = f * n * 4;
+  const a = state.anim, n = a.ledCount, d = a.data, base = f * n * 4, [wr, wg, wb] = previewWhite();
   for (let i = 0, o = base, p = 0; i < n; i++, o += 4, p += 3) {
     const w = d[o + 3];
-    rgb[p] = Math.min(255, d[o] + w); rgb[p + 1] = Math.min(255, d[o + 1] + (w * 178 >> 8)); rgb[p + 2] = Math.min(255, d[o + 2] + (w * 111 >> 8));
+    rgb[p] = Math.min(255, d[o] + (w * wr >> 8)); rgb[p + 1] = Math.min(255, d[o + 1] + (w * wg >> 8)); rgb[p + 2] = Math.min(255, d[o + 2] + (w * wb >> 8));
   }
   viewer.setColors(rgb);
   state.shownFrame = f; state.shownAnim = a;
@@ -3031,7 +3040,7 @@ const wizard = createWizard({
     const d = here?.frameRates?.devices.find(row => row.white) || here?.frameRates?.devices.find(row => row.balance);
     return d ? Object.assign({ name: d.name, on: false }, d.white || {}, { balance: d.balance }) : null;
   },
-  $, el, NAME_RE, cats, confirmDelete, withPin, previewOf, paintThumb,
+  $, el, NAME_RE, cats, confirmDelete, withPin, previewOf, paintThumb, previewWhite,
   rearranged,                                               // a kept scene was loaded: the arrangement in use has changed
   treeSay(text) { setTreeStatus(text, 'warn'); },
   layout: () => state.layout, coords: () => state.coords, capacity: () => state.capacity, fps: () => state.fps, profile: () => state.profile,
