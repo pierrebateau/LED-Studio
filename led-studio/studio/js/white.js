@@ -1,9 +1,12 @@
 // The calibration of a Twinkly device, chosen while the lights show a test (see device_mixer in engine.py):
 //  1. its color balance: red, green and blue are not as alike as a screen's (a purple easily looks blue). The
 //     whole device shows a test color, and green and blue (or red) are dimmed until it looks as it does on screen.
+//     Cheap LEDs lose red faster than blue as they are dimmed, so a balance can have a second set for when dim:
+//     chosen with the test shown at 25% (between 25% and full each color changes gradually from one to the other).
 //  2. on four-color (RGBW) lights, its white LED: runs of five lights by turns the white LED alone and the same
 //     white made from red, green and blue. When the two runs look alike, it fits. Balance first: step 2 compares
 //     the white LED with red, green and blue as balanced.
+// Both tests can be shown at 25%, 50% or full brightness.
 
 function make(tag, props, ...kids) {
   const e = Object.assign(document.createElement(tag), props || {});
@@ -33,8 +36,9 @@ export function openWhiteCalibration(scene, device) {
   return new Promise((resolve) => {
     const white = device.white ? Object.assign({ on: true, kelvin: 3000, gain: 1, amount: 1 }, device.white) : null;
     const balance = Object.assign({ red: 1, green: 1, blue: 1 }, device.balance || {});
+    const dimmed = Object.assign({}, balance, balance.dim || {});
     const owner = 'white-' + (crypto.randomUUID ? crypto.randomUUID() : String(Math.random()).slice(2, 14));
-    let showing = null, keep = null, timer = null, busy = false, color = TESTS[0][0];
+    let showing = null, keep = null, timer = null, busy = false, color = TESTS[0][0], level = 100;
 
     const slider = (label, hint, min, max, step, value, say) => {
       const input = make('input', { type: 'range', min, max, step, value });
@@ -54,8 +58,52 @@ export function openWhiteCalibration(scene, device) {
       0.3, 2, 0.05, white.gain, percent);
     const amount = white && slider('White taken by the white LED', 'Not part of the test. Less keeps more of red, green and blue lit in effects.',
       0, 1, 0.05, white.amount, percent);
-    const values = () => Object.assign({ red: Number(red.input.value), green: Number(green.input.value), blue: Number(blue.input.value) },
-      white ? { kelvin: Number(kelvin.input.value), gain: Number(gain.input.value), amount: Number(amount.input.value) } : {});
+
+    // The balance when dim: off, the balance above is the same at every brightness.
+    const dimRed = slider('Red when dim', '', 0.3, 1, 0.01, dimmed.red, percent);
+    const dimGreen = slider('Green when dim', '', 0.3, 1, 0.01, dimmed.green, percent);
+    const dimBlue = slider('Blue when dim', 'Show the test at 25% for these. Between 25% and 100% each color changes gradually from one balance to the other.', 0.3, 1, 0.01, dimmed.blue, percent);
+    const dimTick = make('input', { type: 'checkbox', checked: !!balance.dim });
+    const dimRows = make('div', { className: 'white-dim' }, dimRed.row, dimGreen.row, dimBlue.row);
+    dimRows.hidden = !balance.dim;
+    const dimCheck = make('label', { className: 'check white-check' }, dimTick,
+      make('span', { textContent: 'A different balance when dim, for lights whose purple is right at 100% but turns blue at 25%' }));
+
+    const values = () => Object.assign({ red: Number(red.input.value), green: Number(green.input.value), blue: Number(blue.input.value),
+      dim: dimTick.checked ? { red: Number(dimRed.input.value), green: Number(dimGreen.input.value), blue: Number(dimBlue.input.value) } : null },
+    white ? { kelvin: Number(kelvin.input.value), gain: Number(gain.input.value), amount: Number(amount.input.value) } : {});
+
+    // How bright both tests are shown, as the eye sees it.
+    const levels = make('div', { className: 'seg-row white-levels' });
+    levels.setAttribute('role', 'group');
+    levels.setAttribute('aria-label', 'Test brightness');
+    const setLevel = (v) => {
+      level = v;
+      for (const b of levels.children) {
+        const on = Number(b.dataset.level) === v;
+        b.classList.toggle('on', on);
+        b.setAttribute('aria-pressed', String(on));
+      }
+      changed();
+    };
+    for (const v of [25, 50, 100]) {
+      const b = make('button', { type: 'button', className: 'seg', textContent: v + '%' });
+      b.dataset.level = String(v);
+      b.addEventListener('click', () => setLevel(v));
+      levels.append(b);
+    }
+    dimTick.addEventListener('change', () => {
+      dimRows.hidden = !dimTick.checked;
+      if (dimTick.checked) {
+        for (const [from, to] of [[red, dimRed], [green, dimGreen], [blue, dimBlue]]) {
+          to.input.value = from.input.value;
+          to.input.dispatchEvent(new Event('input'));
+        }
+        setLevel(25);                              // the dim balance is chosen at 25%
+      } else {
+        changed();
+      }
+    });
 
     // The test colors, and the one chosen beside the screen's own, to compare with the lights.
     const shown = make('i', { className: 'white-shown' });
@@ -90,10 +138,11 @@ export function openWhiteCalibration(scene, device) {
     const card = make('div', { className: 'dialog-card white-card' }, title,
       make('h3', { textContent: (white ? '1. ' : '') + 'Color balance' }),
       make('p', { textContent: `${device.name}: show a test color and compare the lights with the color here. Lower the colors that are too strong until they look the same. Try purple, orange and white.${white ? ' The test uses red, green and blue only, without the white LED: white then shows their balance best.' : ''}` }),
-      make('div', { className: 'white-compare' }, picks, shown), red.row, green.row, blue.row,
+      make('div', { className: 'white-level-row' }, make('span', { textContent: 'Test brightness' }), levels),
+      make('div', { className: 'white-compare' }, picks, shown), red.row, green.row, blue.row, dimCheck, dimRows,
       make('div', { className: 'white-actions' }, testColor),
       white ? make('h3', { textContent: '2. White LED' }) : null,
-      white ? make('p', { textContent: 'The lights show runs of five: the white LED alone, which stays the same, and the same white made from red, green and blue (RGB). The first two sliders change only the RGB runs. When both runs look alike, the sliders say what your white LED is like.' }) : null,
+      white ? make('p', { textContent: 'The lights show runs of five: the white LED alone, which stays the same, and the same white made from red, green and blue (RGB). The first two sliders change only the RGB runs. When both runs look alike, the sliders say what your white LED is like. At 100% a white LED brighter than red, green and blue together cannot be matched: use 50%.' }) : null,
       white ? kelvin.row : null, white ? gain.row : null, white ? amount.row : null,
       white ? make('div', { className: 'white-actions' }, testWhite) : null,
       note, make('div', { className: 'dialog-buttons' }, cancel, save));
@@ -101,6 +150,7 @@ export function openWhiteCalibration(scene, device) {
     root.setAttribute('role', 'dialog');
     root.setAttribute('aria-modal', 'true');
     choose(color);
+    setLevel(level);
 
     const tell = (text, kind) => { note.className = 'note' + (kind ? ' ' + kind : ''); note.textContent = text; };
     const label = () => {
@@ -111,7 +161,7 @@ export function openWhiteCalibration(scene, device) {
       const mode = showing;
       if (!mode) { return; }
       try {
-        await post('api/white-test', scene, Object.assign({ action: 'show', owner, target: device.target, mode, color }, values()));
+        await post('api/white-test', scene, Object.assign({ action: 'show', owner, target: device.target, mode, color, level }, values()));
         tell(mode === 'color' ? 'The lights show the test color. Compare them with the color here.' : 'The lights show the white test. Compare the runs of five.', 'good');
       } catch (err) {
         stopTest(false);

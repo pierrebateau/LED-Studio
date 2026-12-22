@@ -885,6 +885,11 @@ label.wz-field.check input { margin-top: 2px; accent-color: var(--accent); }
 .white-tests input[type=color] { width: 30px; height: 26px; margin: 0; padding: 0; letter-spacing: normal; }
 .white-shown { flex: none; width: 54px; height: 54px; border-radius: 14px; border: 1px solid var(--line-strong); }
 .white-actions { display: flex; justify-content: flex-end; margin-top: 12px; }
+.white-level-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 12px; font-size: 13px; }
+.white-level-row > span { color: var(--muted); font-weight: 500; }
+.white-card label.white-check { display: flex; align-items: flex-start; gap: 8px; margin-top: 16px; font-size: 13px; line-height: 1.4; cursor: pointer; }
+.white-card label.white-check input { margin-top: 2px; accent-color: var(--accent); }
+.white-dim[hidden] { display: none; }
 .dialog-buttons .dialog-save { margin-right: auto; }
 .dialog[hidden] { display: none; }
 .ed-block { margin-top: 10px; background: var(--panel-2); border-radius: 12px; }
