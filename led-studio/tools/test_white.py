@@ -173,6 +173,10 @@ class White(unittest.TestCase):
         self.assertEqual(len(block), self.c.leds * 4)
         self.assertEqual(tuple(block[:4]), (0, 255, 0, 127))
         self.assertEqual(self.e.balance_of(self.c)["blue"], 1.0)
+        # White is shown by red, green and blue alone, for their balance, even with the white LED on.
+        self.e.white_test(dict(action="show", owner="calibrate-2", target=self.target, mode="color", color="#ffffff", green=0.8))
+        block = self.e.start_locator.call_args.args[2]
+        self.assertEqual(tuple(block[:4]), (0, 255, int(255 * 0.8), 255))       # w, r, g, b: no white LED
         with self.assertRaises(self.e.StudioError):
             self.e.white_test(dict(action="show", owner="calibrate-2", target=self.target, mode="color", color="purple"))
 

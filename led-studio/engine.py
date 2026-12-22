@@ -1627,7 +1627,9 @@ def white_test(body):
             raise StudioError("Unknown calibration action.")
         cal, bal = calibration_asked(c, body)
         if body.get("mode", "white") == "color":
-            block = color_test_block(c, body.get("color"), cal, bal)
+            # Red, green and blue alone, without the white LED: it is their balance being chosen (a white or pastel
+            # would otherwise be shown mostly by the white LED). The white LED is compared with them in mode "white".
+            block = color_test_block(c, body.get("color"), None, bal)
         elif cal is None:
             raise StudioError("This device has no white LED.")
         else:

@@ -89,7 +89,7 @@ export function openWhiteCalibration(scene, device) {
     const title = make('h2', { tabIndex: -1, textContent: white ? 'Calibrate colors and white LED' : 'Calibrate colors' });
     const card = make('div', { className: 'dialog-card white-card' }, title,
       make('h3', { textContent: (white ? '1. ' : '') + 'Color balance' }),
-      make('p', { textContent: `${device.name}: show a test color and compare the lights with the color here. Lower the colors that are too strong until they look the same. Try purple, orange and white.` }),
+      make('p', { textContent: `${device.name}: show a test color and compare the lights with the color here. Lower the colors that are too strong until they look the same. Try purple, orange and white.${white ? ' The test uses red, green and blue only, without the white LED: white then shows their balance best.' : ''}` }),
       make('div', { className: 'white-compare' }, picks, shown), red.row, green.row, blue.row,
       make('div', { className: 'white-actions' }, testColor),
       white ? make('h3', { textContent: '2. White LED' }) : null,
