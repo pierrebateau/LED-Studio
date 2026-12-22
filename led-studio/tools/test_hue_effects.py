@@ -35,6 +35,20 @@ class HueEffects(unittest.TestCase):
             self.assertEqual("kelvin" in s, s["group"] == "Defaults")
             self.assertTrue(s["group"] == "Defaults" or s["group"] in hue.MOVES, s)
 
+    def test_dim_scenes_are_drawn_dimmer_but_never_too_dark(self):
+        self.assertEqual(hue.bright(254), 1.0)
+        self.assertEqual(hue.bright(127), 0.5)
+        self.assertEqual(hue.bright(17), 0.3)
+        self.assertIsNone(hue.dimmer(250))
+        veil = hue.dimmer(64)
+        self.assertEqual((veil["type"], veil["blend"], veil["colors"]["a"]), ("solid", "multiply", "#000000"))
+        self.assertEqual(veil["opacity"], 0.7)
+        for name, cat, text in hue.effects():
+            comp = json.loads(re.search(r"^var composition = (.*);$", text, re.M).group(1))
+            for L in comp["layers"]:
+                if L["blend"] == "multiply":
+                    self.assertLessEqual(L["opacity"], 0.7, name)
+
     def test_writing_leaves_effects_changed_by_hand_alone(self):
         with tempfile.TemporaryDirectory() as folder:
             mine = os.path.join(folder, "my-effects")

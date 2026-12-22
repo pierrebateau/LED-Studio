@@ -127,6 +127,19 @@ MOVES = {"Cozy": calm, "Refreshing": calm, "Dreamy": calm, "Peaceful": calm, "Pu
          "Futuristic": futuristic, "Halloween": spooky, "Winter holidays": festive}
 
 
+def bright(bri):
+    """How bright a scene is drawn, from its Hue brightness (1 to 254): calm and night scenes are dimmer. Never
+    below 30 %, so that nothing is too dark to see on the lights."""
+    return max(0.3, min(1.0, bri / 254.0))
+
+
+def dimmer(bri):
+    """A black layer over everything, multiplied in: it dims the whole scene evenly (the white LED too), and can be
+    changed (or removed) in the Effect Wizard like any other layer. None when the scene is at (nearly) full brightness."""
+    veil = round(1 - bright(bri), 2)
+    return layer("solid", ["#000000"], {}, veil, "multiply") if veil >= 0.05 else None
+
+
 def scene_effect(s):
     """The script for one scene of hue-palettes.json."""
     if "kelvin" in s:
@@ -138,6 +151,9 @@ def scene_effect(s):
         cols = (s["colors"] * 5)[:5]
         about = " ".join(cols)
         seconds, base, layers = MOVES[s["group"]](cols)
+        veil = dimmer(s["bri"])
+        if veil:
+            layers.append(veil)
     comp = {"name": s["name"], "shape": "cone", "seconds": seconds, "base": base, "layers": layers}
     return ("// %s\n// Made with the Effect Wizard in LED Studio. Open it there to change it.\n"
             "// After the Hue scene \"%s\" (%s): %s\n"
