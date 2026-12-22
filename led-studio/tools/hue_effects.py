@@ -68,9 +68,17 @@ def dim(hex_, k):
     return "#%02x%02x%02x" % tuple(round(((v >> s) & 255) * k) for s in (16, 8, 0))
 
 
+# The prism layer's colors run slanted, round and up together. Seen through a plane tilted by -45 degrees they flow
+# straight across the lights instead, as the Hue lamps' colors do (the Effect Wizard's Projection plane, Tilt -45).
+STRAIGHT = {"yaw": 0, "pitch": -45, "height": 2.6}
+
+
 def layer(kind, colors, p, opacity=1.0, blend="normal"):
-    return {"type": kind, "start": 0, "end": 1, "fade": 0.04, "opacity": opacity, "blend": blend,
+    made = {"type": kind, "start": 0, "end": 1, "fade": 0.04, "opacity": opacity, "blend": blend,
             "colors": dict(zip("abcd", colors)), "p": p}
+    if kind == "prism":
+        made["plane"] = dict(STRAIGHT)
+    return made
 
 
 # ---------- the scenes ----------
