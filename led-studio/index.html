@@ -1623,8 +1623,9 @@
       if (!status.ok) { throw new Error('Scene unavailable'); }
       const source = await status.json(), todo = toRedo(source), map = source.map;
       if (!todo.length) { finished = true; return; }
-      const playing = todo.findIndex((e) => e.id === source.current);
-      if (playing > 0) { todo.unshift(...todo.splice(playing, 1)); }
+      // What is playing first, then favorites and designs in a playlist or timer, then the rest.
+      const rank = (e) => e.id === source.current ? 0 : e.first ? 1 : 2;
+      todo.sort((a, b) => rank(a) - rank(b));
       redo.left = todo.length;
       const changed = () => mapping() || !state || redo.pending.has(scene) || (state.scene === scene && state.map !== map);
       const layout = await readLayout(scene);

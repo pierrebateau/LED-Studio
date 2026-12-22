@@ -186,6 +186,16 @@ class FastRedraw(unittest.TestCase):
         self.assertEqual(order[0], ids["Test"])
         self.assertEqual(set(order[1:3]), {ids["Beta"], ids["Gamma"]})
         self.assertEqual(order[3], ids["Alpha"])
+        # Pages that must draw them (no kept frames) get the same hints.
+        for uid in ids.values():
+            (self.lib / (uid + ".raw")).unlink()
+        status = {e["id"]: e for e in self.e.studio_publish_status()}
+        self.assertTrue(status[ids["Gamma"]]["first"] and status[ids["Beta"]]["first"])
+        self.assertNotIn("first", status[ids["Alpha"]])
+        self.assertTrue(status[ids["Test"]]["playing"])
+        effects = {e["id"]: e for e in self.e.get_state(redraw_only=True)["effects"]}
+        self.assertTrue(effects[ids["Gamma"]]["first"])
+        self.assertNotIn("first", effects[ids["Alpha"]])
         self.e.STREAMER.current = None
 
     def test_removing_and_backups(self):

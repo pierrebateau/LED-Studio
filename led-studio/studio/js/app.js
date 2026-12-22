@@ -1264,7 +1264,9 @@ async function publishAll() {
         else { group.push({ s, to, layout, x }); }
       }
     }
-    const priority = batch => batch[0].x.playing ? 1 : 0;
+    // What is playing first, then favorites and effects in a playlist or timer ("first"), then the rest.
+    // (The server draws designs again by itself after a calibration change; these are the ones it cannot.)
+    const priority = batch => batch.some(({ x }) => x.playing) ? 2 : batch.some(({ x }) => x.first) ? 1 : 0;
     const ordered = Array.from(batches.values()).sort((a, b) => priority(b) - priority(a));
     for (const batch of ordered) {
       if (rates !== publishing.rates) { publishing.again = true; break; }

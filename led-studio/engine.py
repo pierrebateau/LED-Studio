@@ -3099,10 +3099,13 @@ def get_state(redraw_only=False):
                 "skip": REDRAW["failed"].get(m["id"]) == here,                   # ... and a page could not draw it again (redraw_claim)
                 "cats": sorted_into["effects"].get(m.get("name") or "", [])}
                for m in designs]
+    first = redraw_first() if any(e["old"] for e in effects) else ()
     for effect, meta in zip(effects, designs):
         if effect["old"]:
             effect["generation"] = design_generation(effect["id"])
             effect["room"] = room_design(effect["id"], meta)
+            if effect["id"] in first:
+                effect["first"] = True              # (a page draws these again before the others)
     if by_server:
         redraw_soon()
     stale = sum(e["old"] for e in effects)
@@ -4688,7 +4691,7 @@ def studio_publish_status():
     """For every effect saved in LED Studio: is it on this scene's mobile view, and made from the script as it is now?
     LED Studio uses this to put effects on the mobile view by itself. 'ok', 'changed' (the script has been edited
     since) or 'missing'. A design out of date only for a new calibration is 'ok': the server draws it again itself
-    (redraw_for_calibration)."""
+    (redraw_for_calibration). "playing" and "first" (a favorite, or in a playlist or timer) say what to draw first."""
     out, fits = [], {m["id"]: m for m in library_designs(include_stale=True)}
     here, everywhere, included = map_mark(), None, in_room()
     rate, whole_rate, shape = render_fps(), None, shape_mark()
@@ -4748,9 +4751,12 @@ def studio_publish_status():
         out.append({"id": uid, "name": meta["name"], "mobile": True, "state": "changed",
                     "fps": meta.get("fps", 12), "liveSeconds": loop_seconds(meta, rate),
                     "generation": design_generation(uid), "settings": design_settings(uid)})
+    first = redraw_first() if any(entry["state"] != "ok" for entry in out) else ()
     for entry in out:
         if entry["id"] == STREAMER.current:
             entry["playing"] = True
+        if entry["id"] in first:
+            entry["first"] = True
     if by_server:
         redraw_soon()
     return out
