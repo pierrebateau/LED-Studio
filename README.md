@@ -104,6 +104,13 @@ Open the Studio address printed by the installer on a computer on the same netwo
 - **Map your lights with a phone.** Open **Settings → Map lights** on the Remote. Use the secure address on port 8443 so your browser can access the camera. Check that the address is your own server before accepting its self-signed certificate. Connect the phone to your home WiFi.
 - **Keep it private.** Set a PIN for the Remote under **Mobile view**. Use **Preset Protection** to require a PIN for deletions.
 
+## Colors, the white LED and Hue effects
+
+- **Twinkly lights with a white LED (RGBW)** use it for every color. Warm whites, pastels and soft tints come out fuller. Untick **White LED** in **Devices** to use it only for whites chosen in kelvin in the Effect Wizard.
+- **Calibrate each Twinkly controller.** In **Devices**, press **Calibrate…**. The lights show a test color: lower red, green or blue until the lights look like the color on screen. Purple that looks blue? Lower blue. Orange that looks yellow? Lower green. On RGBW lights, then move the white LED sliders until the two kinds of white on the lights match.
+- **Copy a calibration.** Lights of the same kind are often alike. In the calibration, choose **Copy to other devices…** and tick the controllers that should get it, also in other scenes.
+- **Hue scenes and effects.** The **Hue scenes** category has 146 effects made from the colors of the Philips Hue scene gallery. **Hue effects** has Candle, Fireplace, Sparkle, Glisten, Opal, Prism, Underwater, Cosmos, Sunbeam and Enchant. Open any of them in the Effect Wizard to change it.
+
 ## If something does not work
 
 Open **Advanced** and press **Download report**. If Studio won't open, check the `logs` folder shown in your installation guide. When [reporting an issue](https://github.com/Kloozek09/LED-Studio/issues/new), include the version, controller model and what you saw. Remove personal and network details before posting a report.

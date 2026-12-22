@@ -335,6 +335,105 @@ class White(unittest.TestCase):
         self.assertEqual(status, 200, body)
         self.assertEqual(self.e.white_of(self.c)["amount"], 0.5)
 
+    def post(self, body, scene="main"):
+        h = object.__new__(self.server.Front)
+        h.server = SimpleNamespace(server_address=("127.0.0.1", self.server.PORTS["studio"]))
+        raw = json.dumps(body).encode()
+        h.path, h.command = "/studio/api/white", "POST"
+        h.headers = {"Host": "localhost", "X-Scene": scene, "Content-Length": str(len(raw)),
+                     "Origin": "http://localhost", "Content-Type": "application/json"}
+        h._send, h._text, h.rfile = Mock(), Mock(), io.BytesIO(raw)
+        h._route()
+        return h._send.call_args.args[:2]
+
+
+class CopyCalibration(unittest.TestCase):
+    """One device's calibration copied to others, in the same scene and in other scenes."""
+
+    scene = fixture.SetupSafety.scene
+    calibrate = White.calibrate
+    post = White.post
+
+    def setUp(self):
+        fixture.SetupSafety.setUp(self)
+        both = rgbw_group()
+        both["controllers"].append(dict(both["controllers"][0], ip=fixture.B, name="String 1", offset=10))
+        both["layout"]["devices"].append(dict(both["layout"]["devices"][0], ip=fixture.B, name="String 1", offset=10))
+        both["layout"].update(ledCount=20, strings=[[0, 10], [10, 10]], coords=[p for i in range(2) for p in [float(i), 0.5, 0] * 10])
+        self.server.save_setup(self.left, both)
+        self.server.save_setup(self.right, fixture.group(fixture.C, n=10))        # three colors only
+        self.c, self.twin = self.e.CONTROLLERS
+        self.target, self.twin_target = self.e.member_key(self.c), self.e.member_key(self.twin)
+        self.o = self.right["engine"]
+        self.plain = self.o.CONTROLLERS[0]
+        self.plain_target = self.o.member_key(self.plain)
+
+    def test_copied_to_this_scene_and_another(self):
+        self.calibrate(on=False)                     # whether the white LED is used is not copied
+        self.e.white_settings(dict(target=self.twin_target, on=False))
+        self.e.white_settings(dict(target=self.twin_target, on=True))
+        marks = self.e.map_mark(), self.o.map_mark()
+        status, body = self.post(dict(target=self.target, kelvin=2700, gain=1.2, amount=0.8, blue=0.7, green=0.9,
+                                      copyTo=[dict(scene="main", target=self.twin_target),
+                                              dict(scene="other", target=self.plain_target)]))
+        self.assertEqual(status, 200, body)
+        self.assertEqual([(d["name"], d["white"]) for d in body["copied"]], [("String 1", True), ("String 0", False)])
+        self.assertEqual(body["failed"], [])
+        self.assertEqual(self.e.white_of(self.c), dict(on=False, kelvin=2700, gain=1.2, amount=0.8))
+        self.assertEqual(self.e.white_of(self.twin), dict(on=True, kelvin=2700, gain=1.2, amount=0.8))
+        balance = dict(red=1.0, green=0.9, blue=0.7)
+        self.assertEqual(self.e.balance_of(self.twin), balance)
+        self.assertEqual(self.o.balance_of(self.plain), balance)
+        self.assertIsNone(self.o.white_of(self.plain))
+        # Both scenes draw their designs again, and the answer shows this scene as it is now.
+        self.assertNotEqual(self.e.map_mark(), marks[0])
+        self.assertNotEqual(self.o.map_mark(), marks[1])
+        self.assertEqual(body["map"], self.e.map_mark())
+        self.assertEqual([d["balance"] for d in body["devices"]], [balance, balance])
+        config = json.loads(Path(self.o.CONFIG_PATH).read_text())
+        self.assertEqual(config["controllers"][0]["balance"], balance)
+
+    def test_the_balance_when_dim_is_copied_and_taken_away(self):
+        dim = dict(red=1.0, green=0.8, blue=0.5)
+        self.o.white_settings(dict(target=self.plain_target, blue=0.9, dim=dict(blue=0.4)))
+        status, body = self.post(dict(target=self.target, blue=0.7, dim=dim, copyTo=[dict(scene="main", target=self.twin_target)]))
+        self.assertEqual(status, 200, body)
+        self.assertEqual(self.e.balance_of(self.twin)["dim"], dim)
+        # A balance without one for dim light takes the target's own away.
+        status, body = self.post(dict(target=self.target, dim=None, copyTo=[dict(scene="other", target=self.plain_target)]))
+        self.assertEqual(status, 200, body)
+        self.assertNotIn("dim", self.o.balance_of(self.plain))
+
+    def test_a_three_color_device_copies_only_its_balance(self):
+        self.calibrate(kelvin=2500)
+        status, body = self.post(dict(target=self.plain_target, red=0.8, copyTo=[dict(scene="main", target=self.target)]), scene="other")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(self.e.balance_of(self.c)["red"], 0.8)
+        self.assertEqual(self.e.white_of(self.c)["kelvin"], 2500)
+
+    def test_checked_before_anything_is_saved(self):
+        files = [Path(s["engine"].CONFIG_PATH) for s in self.server.SCENES]
+        before = [f.read_bytes() for f in files]
+        for copy_to, status in [([dict(scene="main", target=self.twin_target), dict(scene="gone", target="x")], 409),
+                                ([dict(scene="other", target="nobody")], 409),
+                                ([dict(scene="main", target=self.target)], 400),
+                                ([dict(scene="other", target=self.plain_target)] * 2, 400),
+                                ([], 400), ("all", 400), ([dict(scene="other")], 400)]:
+            got, body = self.post(dict(target=self.target, blue=0.5, copyTo=copy_to))
+            self.assertEqual(got, status, (copy_to, body))
+        self.assertEqual(before, [f.read_bytes() for f in files])
+        got, body = self.post(dict(target=self.target, blue=0.2, copyTo=[dict(scene="other", target=self.plain_target)]))
+        self.assertEqual(got, 400, body)                                 # a bad value saves nothing either
+        self.assertEqual(before, [f.read_bytes() for f in files])
+
+    def test_a_device_that_cannot_be_saved_is_reported(self):
+        self.o.SCENE["alive"] = False
+        status, body = self.post(dict(target=self.target, blue=0.6, copyTo=[dict(scene="other", target=self.plain_target)]))
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["copied"], [])
+        self.assertEqual([d["name"] for d in body["failed"]], ["String 0"])
+        self.assertEqual(self.e.balance_of(self.c)["blue"], 0.6)
+
 
 if __name__ == "__main__":
     unittest.main()

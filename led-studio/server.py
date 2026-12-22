@@ -324,6 +324,55 @@ def scene_named(sid):
     return next((s for s in SCENES if s["id"] == sid), None)
 
 
+CALIBRATION_KEYS = ("kelvin", "gain", "amount")       # what is copied of a white LED: whether it is used stays each device's own
+
+
+def copy_calibration(scene, body):
+    """Saves the calibration of one Twinkly device (as asked in body, like api/white) and copies it to others, in this
+    scene and in other scenes (body["copyTo"]: [{"scene", "target"}]). Its color balance goes to every device chosen;
+    its white LED's color, brightness and share only to those with a white LED of their own. Each device is saved by
+    its own scene, so each scene draws its designs again for it. Every device is checked before anything is saved;
+    one that could not be saved after that is listed in "failed"."""
+    engine = scene["engine"]
+    asked = body.pop("copyTo")
+    if (not isinstance(asked, list) or not 1 <= len(asked) <= 256
+            or not all(isinstance(t, dict) and isinstance(t.get("scene"), str) and isinstance(t.get("target"), str) for t in asked)):
+        raise engine.StudioError("Choose the devices to copy the calibration to.")
+    with SETUP_LOCK:                                   # (no scene or device comes or goes meanwhile)
+        chosen, seen = [], {(scene["id"], body.get("target"))}
+        for t in asked:
+            if (t["scene"], t["target"]) in seen:
+                raise engine.StudioError("Choose each device once, apart from the one being calibrated.")
+            seen.add((t["scene"], t["target"]))
+            other = scene_named(t["scene"])
+            if not other:
+                raise engine.MapChanged("A scene is no longer there. Choose the devices again.")
+            try:
+                c = other["engine"].white_device(t["target"])
+            except other["engine"].MapChanged:
+                raise engine.MapChanged("A device is no longer there. Choose the devices again.")
+            chosen.append((other, t["target"], c.name))
+        saved = engine.white_settings(body)
+        row = next((d for d in saved["devices"] if d["target"] == body.get("target")), None)
+        if row is None:
+            raise engine.MapChanged("Choose the device again.")
+        copied, failed = [], []
+        for other, target, name in chosen:
+            e = other["engine"]
+            # The whole balance, its balance when dim included (None takes a different one away from the target).
+            change = dict(row["balance"], target=target, dim=row["balance"].get("dim"))
+            try:
+                if row["white"] and e.white_of(e.white_device(target)):
+                    change.update({k: row["white"][k] for k in CALIBRATION_KEYS})
+                e.white_settings(change)
+                copied.append({"scene": other["id"], "target": target, "name": name, "white": "kelvin" in change})
+            except (e.StudioError, e.MapChanged, OSError) as err:
+                failed.append({"scene": other["id"], "target": target, "name": name,
+                               "error": str(err) if not isinstance(err, OSError) else "Could not save the calibration."})
+        # Read again: a device copied to in this same scene changes what it shows.
+        return dict(engine.white_settings(), copied=copied, failed=failed)
+
+
 def scene_list(current):
     out = []
     for s in SCENES:
@@ -2259,8 +2308,13 @@ class Front(BaseHTTPRequestHandler):
             elif (self.command == "GET" and not test) or (self.command == "POST" and self._own_page()):
                 engine = scene["engine"]
                 try:
-                    change = (self._json(2048) or {}) if self.command == "POST" else None
-                    self._send(200, engine.white_test(change) if test else engine.white_settings(change))
+                    change = (self._json(32768) or {}) if self.command == "POST" else None
+                    if test:
+                        self._send(200, engine.white_test(change))
+                    elif change is not None and "copyTo" in change:     # this device's calibration, also on others
+                        self._send(200, copy_calibration(scene, change))
+                    else:
+                        self._send(200, engine.white_settings(change))
                 except engine.MapChanged as err:
                     self._send(409, {"error": str(err)})
                 except (engine.StudioError, engine.ControllerError) as err:

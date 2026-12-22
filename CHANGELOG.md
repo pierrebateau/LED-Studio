@@ -10,6 +10,9 @@
 - **Balance the colors of each Twinkly controller** (RGB and RGBW): purple that looks blue, or orange that looks yellow, is fixed by lowering blue or green. The lights show a test color next to the same color on screen while you move the red, green and blue sliders.
 - **A second color balance for when the lights are dim**: on many LEDs red fades faster than blue, so a purple that is right at full brightness turns blue when dimmed. Tick **A different balance when dim** and set it with the test at 25%; in between, each color changes gradually from one balance to the other. Both calibration tests can now be shown at **25%, 50% or 100%** brightness.
 - **Changing the calibration is fast now**: the server updates your effects by itself in the background, without Studio or your phone drawing them all again. To do this each effect keeps the colors Studio drew for it, packed small beside it (about a third of the effect's own size). Effects saved before this update are drawn again once by Studio, as before. When effects do need drawing again (a new map or frame rate), the one playing goes first, then your favorites and effects in playlists and timers.
+- **Copy a calibration to other devices**: in the calibration, choose **Copy to other devices…** and tick the Twinkly controllers of this scene or other scenes that should get it. They get the color balance, and those with a white LED also its color, brightness and share. Whether each one uses its white LED stays as it was.
+- **Previews show your white LED** when its **White LED** tick is off: an effect's white then goes to the white LED alone, so the Studio, the Effect Wizard and the phone's pictures show it in the color and brightness it was calibrated to. With the tick on, the lights make every white as the warm white of 3000 K, as before. A scene's previews use its first RGBW controller.
+- The README explains the white LED, color calibration and the Hue scenes and effects.
 
 ### Effect Wizard
 

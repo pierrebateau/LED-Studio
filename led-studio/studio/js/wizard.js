@@ -13,7 +13,7 @@
 // layer can then go on everything or only on chosen sets (L.only), and can be one picture across the room or its
 // own copy on each set (L.per), with each set starting a little after the one before (L.gap).
 
-import { toLamp, fromLamp, HEX as RGBW_HEX } from './rgbw.js';
+import { toLamp, fromLamp, HEX as RGBW_HEX, WARM_SHOWN } from './rgbw.js';
 import { TreeViewer } from './viewer.js';
 import { loadRoom, partsFor, sliceOf, deviceData, showRoom } from './room.js';
 import { okToLoad } from './builder.js';
@@ -262,9 +262,10 @@ export function createWizard(host) {
   function showFrame(f) {
     const a = wz.anim, n = a.ledCount, d = a.data, rgb = wz.rgb;
     if (!rgb || rgb.length !== n * 3) { return; }
+    const [wr, wg, wb] = host.previewWhite ? host.previewWhite() : WARM_SHOWN;      // (the white LED: a warm white, or as calibrated)
     for (let i = 0, o = f * n * 4, p = 0; i < n; i++, o += 4, p += 3) {
       const w = d[o + 3];
-      rgb[p] = Math.min(255, d[o] + w); rgb[p + 1] = Math.min(255, d[o + 1] + (w * 178 >> 8)); rgb[p + 2] = Math.min(255, d[o + 2] + (w * 111 >> 8));       // (the white LED is a warm white)
+      rgb[p] = Math.min(255, d[o] + (w * wr >> 8)); rgb[p + 1] = Math.min(255, d[o + 1] + (w * wg >> 8)); rgb[p + 2] = Math.min(255, d[o + 2] + (w * wb >> 8));
     }
     wz.viewer.setColors(rgb);
     wz.shownFrame = f; wz.shownAnim = a;

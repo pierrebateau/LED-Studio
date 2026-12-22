@@ -66,3 +66,15 @@ export function fromLamp(rgbw, cal) {
 }
 
 export const HEX = /^#?[0-9a-f]{6}$/i;
+
+// How a frame's white (its W, see engine.py) is shown on the screen: [r, g, b] in 256ths of W. It is the warm white of
+// 3000 K (#ffb16e) the Studio takes the white LED to be. A four-color device mixing its white LED into every color
+// (cal.on) makes it as that white, whatever its own white LED is like: red, green and blue make up the difference.
+// With its white LED switched off for that, W goes to the white LED alone, which then shows its own color and
+// brightness as calibrated. The screen shows one white for a scene: see previewWhite in app.js.
+export const WARM_SHOWN = [256, 178, 111];
+export function whiteShown(cal) {
+  if (!cal || cal.on !== false || !cal.kelvin || typeof Compose === 'undefined') { return WARM_SHOWN; }
+  const bright = Math.pow(cal.gain || 1, 1 / 2.5);            // the brightness is linear light: as the eye sees it
+  return rgbOf(Compose.kelvin(cal.kelvin)).map(v => Math.min(256, Math.round(v * 256 / 255 * bright)));
+}
