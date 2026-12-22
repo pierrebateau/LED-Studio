@@ -17,7 +17,7 @@ class HueEffects(unittest.TestCase):
         self.assertEqual(hue.categories_missing(made), [])
         self.assertEqual(len([m for m in made if m[1] == "Hue scenes"]), 146)
         self.assertEqual(len([m for m in made if m[1] == "Hue effects"]), 10)
-        self.assertIn("Fuchsia frost", by_hand)
+        self.assertEqual(by_hand, [])                  # every one is as the generator makes it
 
     def test_the_palettes_are_complete_and_well_formed(self):
         with open(hue.PALETTES, encoding="utf-8") as f:
