@@ -24,7 +24,6 @@
 
 - **146 Hue scenes** in the new **Hue scenes** category, made from the colors of the Philips Hue scene gallery (from the palettes collected by [hass-scene_presets](https://github.com/Hypfer/hass-scene_presets)). Each group moves its own way: slow flowing color for Cozy and Peaceful, misty night skies with stars for Serenity, lively color for Party vibes, twinkling bulbs for Winter holidays, and the Hue whites as steady white light.
 - **10 Hue light effects** in the new **Hue effects** category: Candle, Fireplace, Sparkle, Glisten, Opal, Prism, Underwater, Cosmos, Sunbeam and Enchant. Candle, Sparkle, Glisten and Sunbeam use the warm whites of the white LED.
-- **Hue scenes follow the Hue brightness**: calm and night scenes such as Nighttime and Galaxy are dimmer, never below 30 %. It is done by a black *Solid color* layer that tints everything under it; in the Effect Wizard, lower its opacity (or remove it) for a brighter scene.
 - The Hue scenes and effects are made by `led-studio/tools/hue_effects.py` from the palettes in `studio/hue-palettes.json`; `--check` says whether they are still as it makes them. A Hue effect you change and save in the Effect Wizard is never overwritten.
 
 ## LED Studio v1.392 BETA8
