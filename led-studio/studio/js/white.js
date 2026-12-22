@@ -1,0 +1,167 @@
+// The calibration of a Twinkly device, chosen while the lights show a test (see device_mixer in engine.py):
+//  1. its color balance: red, green and blue are not as alike as a screen's (a purple easily looks blue). The
+//     whole device shows a test color, and green and blue (or red) are dimmed until it looks as it does on screen.
+//  2. on four-color (RGBW) lights, its white LED: runs of five lights by turns the white LED alone and the same
+//     white made from red, green and blue. When the two runs look alike, it fits. Balance first: step 2 compares
+//     the white LED with red, green and blue as balanced.
+
+function make(tag, props, ...kids) {
+  const e = Object.assign(document.createElement(tag), props || {});
+  for (const k of kids) { if (k) { e.append(k); } }
+  return e;
+}
+
+async function post(path, scene, body) {
+  const res = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Scene': scene.id }, body: JSON.stringify(body) });
+  const out = await res.json().catch(() => ({}));
+  if (!res.ok) { throw new Error(out.error || 'Could not reach LED Studio.'); }
+  return out;
+}
+
+// Saves a change to one device's white LED; resolves the frame rates and white settings of the scene as saved.
+export function saveWhite(scene, device, change) {
+  return post('api/white', scene, Object.assign({ target: device.target }, change));
+}
+
+// The colors to balance with: the ones that show a poor balance first (purple and pink go blue, orange goes red or
+// yellow), and white.
+const TESTS = [['#8000ff', 'Purple'], ['#c040ff', 'Violet'], ['#ff40c0', 'Pink'], ['#ff8000', 'Orange'],
+  ['#ffd000', 'Yellow'], ['#00c0b0', 'Teal'], ['#ffffff', 'White']];
+
+// Opens the calibration for one device. Resolves the saved settings, or null if it was cancelled.
+export function openWhiteCalibration(scene, device) {
+  return new Promise((resolve) => {
+    const white = device.white ? Object.assign({ on: true, kelvin: 3000, gain: 1, amount: 1 }, device.white) : null;
+    const balance = Object.assign({ red: 1, green: 1, blue: 1 }, device.balance || {});
+    const owner = 'white-' + (crypto.randomUUID ? crypto.randomUUID() : String(Math.random()).slice(2, 14));
+    let showing = null, keep = null, timer = null, busy = false, color = TESTS[0][0];
+
+    const slider = (label, hint, min, max, step, value, say) => {
+      const input = make('input', { type: 'range', min, max, step, value });
+      const out = make('output', { textContent: say(Number(value)) });
+      input.setAttribute('aria-label', label);
+      input.addEventListener('input', () => { out.textContent = say(Number(input.value)); changed(); });
+      const help = hint ? make('small', { textContent: hint }) : null;
+      return { input, row: make('label', { className: 'white-slider' }, make('span', { textContent: label }), input, out, help) };
+    };
+    const percent = v => Math.round(v * 100) + '%';
+    const red = slider('Red', '', 0.3, 1, 0.01, balance.red, percent);
+    const green = slider('Green', '', 0.3, 1, 0.01, balance.green, percent);
+    const blue = slider('Blue', 'Purple turning blue? Lower blue. Orange turning yellow? Lower green.', 0.3, 1, 0.01, balance.blue, percent);
+    const kelvin = white && slider('Color of the white LED', 'Move until the RGB runs match the white LED\'s color.',
+      2000, 6500, 100, white.kelvin, v => v + ' K');
+    const gain = white && slider('Brightness of the white LED', 'Move until the RGB runs are as bright as the white LED.',
+      0.3, 2, 0.05, white.gain, percent);
+    const amount = white && slider('White taken by the white LED', 'Not part of the test. Less keeps more of red, green and blue lit in effects.',
+      0, 1, 0.05, white.amount, percent);
+    const values = () => Object.assign({ red: Number(red.input.value), green: Number(green.input.value), blue: Number(blue.input.value) },
+      white ? { kelvin: Number(kelvin.input.value), gain: Number(gain.input.value), amount: Number(amount.input.value) } : {});
+
+    // The test colors, and the one chosen beside the screen's own, to compare with the lights.
+    const shown = make('i', { className: 'white-shown' });
+    const picks = make('div', { className: 'wz-swatches white-tests' });
+    const custom = make('input', { type: 'color', value: color });
+    custom.setAttribute('aria-label', 'Another test color');
+    const choose = (c) => {
+      color = c;
+      custom.value = c;
+      shown.style.background = c;
+      for (const b of picks.querySelectorAll('button')) { b.setAttribute('aria-pressed', String(b.dataset.color === c)); }
+      if (showing === 'color') { changed(); }
+    };
+    for (const [c, name] of TESTS) {
+      const b = make('button', { type: 'button', title: name });
+      b.dataset.color = c;
+      b.style.background = c;
+      b.setAttribute('aria-label', 'Test color ' + name);
+      b.addEventListener('click', () => choose(c));
+      picks.append(b);
+    }
+    custom.addEventListener('input', () => choose(custom.value));
+    picks.append(custom);
+
+    const note = make('p', { className: 'note' });
+    note.setAttribute('role', 'status');
+    const testColor = make('button', { type: 'button', textContent: 'Show color on the lights' });
+    const testWhite = white && make('button', { type: 'button', textContent: 'Show white test on the lights' });
+    const cancel = make('button', { type: 'button', textContent: 'Cancel' });
+    const save = make('button', { type: 'button', className: 'primary', textContent: 'Save' });
+    const title = make('h2', { tabIndex: -1, textContent: white ? 'Calibrate colors and white LED' : 'Calibrate colors' });
+    const card = make('div', { className: 'dialog-card white-card' }, title,
+      make('h3', { textContent: (white ? '1. ' : '') + 'Color balance' }),
+      make('p', { textContent: `${device.name}: show a test color and compare the lights with the color here. Lower the colors that are too strong until they look the same. Try purple, orange and white.` }),
+      make('div', { className: 'white-compare' }, picks, shown), red.row, green.row, blue.row,
+      make('div', { className: 'white-actions' }, testColor),
+      white ? make('h3', { textContent: '2. White LED' }) : null,
+      white ? make('p', { textContent: 'The lights show runs of five: the white LED alone, which stays the same, and the same white made from red, green and blue (RGB). The first two sliders change only the RGB runs. When both runs look alike, the sliders say what your white LED is like.' }) : null,
+      white ? kelvin.row : null, white ? gain.row : null, white ? amount.row : null,
+      white ? make('div', { className: 'white-actions' }, testWhite) : null,
+      note, make('div', { className: 'dialog-buttons' }, cancel, save));
+    const root = make('div', { className: 'dialog' }, card);
+    root.setAttribute('role', 'dialog');
+    root.setAttribute('aria-modal', 'true');
+    choose(color);
+
+    const tell = (text, kind) => { note.className = 'note' + (kind ? ' ' + kind : ''); note.textContent = text; };
+    const label = () => {
+      testColor.textContent = showing === 'color' ? 'Stop showing the color' : 'Show color on the lights';
+      if (testWhite) { testWhite.textContent = showing === 'white' ? 'Stop the white test' : 'Show white test on the lights'; }
+    };
+    async function show() {
+      const mode = showing;
+      if (!mode) { return; }
+      try {
+        await post('api/white-test', scene, Object.assign({ action: 'show', owner, target: device.target, mode, color }, values()));
+        tell(mode === 'color' ? 'The lights show the test color. Compare them with the color here.' : 'The lights show the white test. Compare the runs of five.', 'good');
+      } catch (err) {
+        stopTest(false);
+        tell(err.message, 'bad');
+      }
+    }
+    function changed() {
+      if (!showing) { return; }
+      clearTimeout(timer);
+      timer = setTimeout(show, 150);
+    }
+    function stopTest(send) {
+      clearTimeout(timer);
+      clearInterval(keep);
+      keep = null;
+      if (showing && send !== false) { post('api/white-test', scene, { action: 'stop', owner }).catch(() => {}); }
+      showing = null;
+      label();
+    }
+    function toggle(mode) {
+      if (showing === mode) { stopTest(); tell(''); return; }
+      const was = showing;
+      showing = mode;
+      label();
+      show();
+      if (!was) { keep = setInterval(() => post('api/white-test', scene, { action: 'keep', owner, target: device.target }).catch(() => {}), 8000); }
+    }
+    testColor.addEventListener('click', () => toggle('color'));
+    if (testWhite) { testWhite.addEventListener('click', () => toggle('white')); }
+    const close = (answer) => {
+      stopTest();
+      root.remove();
+      document.removeEventListener('keydown', onKey, true);
+      resolve(answer);
+    };
+    cancel.addEventListener('click', () => close(null));
+    save.addEventListener('click', async () => {
+      if (busy) { return; }
+      busy = save.disabled = true;
+      tell('Saving…');
+      try { close(await saveWhite(scene, device, values())); }
+      catch (err) { tell(err.message || 'Could not save the calibration.', 'bad'); }
+      finally { busy = save.disabled = false; }
+    });
+    const onKey = (e) => {
+      if (e.key === 'Escape' && !busy) { e.preventDefault(); e.stopPropagation(); close(null); }
+      else if (e.key !== 'Tab') { e.stopPropagation(); }                    // the page's own shortcuts wait their turn
+    };
+    document.addEventListener('keydown', onKey, true);
+    document.body.append(root);
+    title.focus();
+  });
+}

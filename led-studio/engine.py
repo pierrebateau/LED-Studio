@@ -1296,6 +1296,154 @@ def member_key(c):
     return hashlib.sha256(json.dumps(bits).encode()).hexdigest()[:32]
 
 
+# The white LED of four-color (RGBW) Twinkly lights. Studio frames give each light red, green, blue and a white that
+# is the 3000 K warm white (#ffb16e) the Effect Wizard takes the white LED to be. On a four-color device with its
+# White LED switched on, every color's shared white part is moved to the white LED, calibrated per device: its
+# color temperature, how bright it is next to red, green and blue together, and how much of the white it takes.
+# Worked out once for each design when it is cut into the device's frames, never while playing.
+WHITE_DEFAULT = {"on": True, "kelvin": 3000, "gain": 1.0, "amount": 1.0}
+WHITE_KELVIN = (2000, 6500)
+WHITE_GAIN = (0.3, 2.0)
+
+
+def kelvin_rgb(k):
+    """The color of a white of k kelvin, 0 to 255 for each. The same sums as kelvin() in runtime/Compose.js: keep the two alike."""
+    t = max(1000, min(12000, float(k) or 3000)) / 100
+    r = 255 if t <= 66 else 329.698727446 * (t - 60) ** -0.1332047592
+    g = 99.4708025861 * math.log(t) - 161.1195681661 if t <= 66 else 288.1221695283 * (t - 60) ** -0.0755148492
+    b = 255 if t >= 66 else 0 if t <= 19 else 138.5177312231 * math.log(t - 10) - 305.0447927307
+    return tuple(max(0, min(255, int(math.floor(v + 0.5)))) for v in (r, g, b))
+
+
+WARM_RGB = kelvin_rgb(3000)          # what a Studio frame's white means
+
+
+def tidy_white(given):
+    """A device's white calibration as config.json keeps it, or None for the defaults."""
+    if not isinstance(given, dict):
+        return None
+    out = dict(WHITE_DEFAULT)
+    if type(given.get("on")) is bool:
+        out["on"] = given["on"]
+    k = given.get("kelvin")
+    if type(k) is int and WHITE_KELVIN[0] <= k <= WHITE_KELVIN[1]:
+        out["kelvin"] = k
+    for key, (low, high) in (("gain", WHITE_GAIN), ("amount", (0.0, 1.0))):
+        v = given.get(key)
+        if type(v) in (int, float) and low <= v <= high:
+            out[key] = round(float(v), 3)
+    return out
+
+
+# Red, green and blue of Twinkly lights are not as alike as a screen's: a purple easily looks blue on them. Each
+# device's balance dims green and blue (or red) so its colors look as they do on the screen. 1 is as it is.
+BALANCE_DEFAULT = {"red": 1.0, "green": 1.0, "blue": 1.0}
+BALANCE_RANGE = (0.3, 1.0)
+CHANNELS = ("red", "green", "blue")
+
+
+def tidy_balance(given):
+    """A device's color balance as config.json keeps it, or None for the default."""
+    if not isinstance(given, dict):
+        return None
+    out = dict(BALANCE_DEFAULT)
+    for key in CHANNELS:
+        v = given.get(key)
+        if type(v) in (int, float) and BALANCE_RANGE[0] <= v <= BALANCE_RANGE[1]:
+            out[key] = round(float(v), 3)
+    return None if out == BALANCE_DEFAULT else out
+
+
+def balance_of(c):
+    """The color balance of a Twinkly device, or None for other lights (a Hue bridge or Govee light balances its own)."""
+    if getattr(c, "kind", "twinkly") != "twinkly":
+        return None
+    return dict(getattr(c, "balance", None) or BALANCE_DEFAULT)
+
+
+def has_white(c):
+    return getattr(c, "kind", "twinkly") == "twinkly" and c.bytes_per_led == 4
+
+
+def white_of(c):
+    """The white calibration of a four-color device, or None for one without a white LED."""
+    if not has_white(c):
+        return None
+    return dict(getattr(c, "white", None) or WHITE_DEFAULT)
+
+
+def white_mark():
+    """The white calibration and color balance of every Twinkly device: designs are drawn again when either changes."""
+    marks = [[member_key(c), w["on"], w["kelvin"], w["gain"], w["amount"]] for c in CONTROLLERS for w in [white_of(c)] if w and w["on"]]
+    marks += [[member_key(c), [b[k] for k in CHANNELS]] for c in CONTROLLERS for b in [balance_of(c)] if b and b != BALANCE_DEFAULT]
+    return hashlib.sha1(json.dumps(marks).encode()).hexdigest()[:12] if marks else ""
+
+
+def white_light(cal):
+    """The light of the white LED at full, as red, green and blue at full would give it (linear, 0 to 1 and more)."""
+    return [(v / 255.0) ** 2.5 * cal["gain"] for v in kelvin_rgb(cal["kelvin"])]
+
+
+def white_mixer(cal, bal=None):
+    """A function from a Studio frame's r, g, b, w (0-255, as the eye should see them) to the device's own w, r, g, b
+    bytes for the LEDs, with the white LED calibrated by cal and red, green and blue balanced by bal. Already
+    corrected for real LEDs (no GAMMA after it)."""
+    wc, amount, warm = white_light(cal), cal["amount"], [v / 255.0 for v in WARM_RGB]
+    gains = [(bal or BALANCE_DEFAULT)[k] for k in CHANNELS]
+    seen = {}
+
+    def mix(key):
+        out = seen.get(key)
+        if out is None:
+            r, g, b, w = key
+            light = [((v / 255.0) + w / 255.0 * k) ** 2.5 for v, k in zip((r, g, b), warm)]
+            share = min(1.0, amount * min(l / c for l, c in zip(light, wc))) if amount > 0 else 0.0
+            rgb = [max(0, min(255, int((l - share * c) * k * 255.0 + 1e-9))) for l, c, k in zip(light, wc, gains)]
+            out = seen[key] = bytes([int(share * 255.0 + 1e-9)] + rgb)
+        return out
+    return mix
+
+
+def balance_mixer(c, bal):
+    """Like white_mixer, for a Twinkly device whose white LED (if it has one) only shows the Effect Wizard's whites:
+    its red, green and blue corrected for real LEDs each by their own share of the balance."""
+    tables = [bytes(int((v / 255.0) ** 2.5 * bal[k] * 255.0) for v in range(256)) for k in CHANNELS]
+    seen, four = {}, c.bytes_per_led == 4
+
+    def mix(key):
+        out = seen.get(key)
+        if out is None:
+            r, g, b, w = key
+            if four:                                 # four-color strings take white first
+                out = bytes([GAMMA[w], tables[0][r], tables[1][g], tables[2][b]])
+            else:                                    # the white LED's warm white made from the colors, as split_frames does
+                r, g, b = min(255, r + w), min(255, g + (w * 178 >> 8)), min(255, b + (w * 111 >> 8))
+                out = bytes([tables[0][r], tables[1][g], tables[2][b]])
+            seen[key] = out
+        return out
+    return mix
+
+
+def device_mixer(c, cal=None, bal=None, force=False):
+    """The function that makes a Studio color (r, g, b, w) into this device's own bytes, with its white LED and color
+    balance; None where the plain conversion in split_frames gives the same (unless force). cal and bal stand in
+    for the device's own, to show a calibration before it is saved."""
+    if getattr(c, "kind", "twinkly") != "twinkly":
+        return None
+    cal = cal if cal is not None else white_of(c)
+    bal = bal if bal is not None else balance_of(c)
+    if cal and cal["on"]:
+        return white_mixer(cal, bal)
+    if bal != BALANCE_DEFAULT or force:
+        return balance_mixer(c, bal)
+    return None
+
+
+def mixed_frames(led, mix):
+    """One frame of Studio colors (r, g, b, w per light) as a device's own bytes, color by color."""
+    return b"".join(mix(tuple(led[i:i + 4])) for i in range(0, len(led), 4))
+
+
 TWINKLY_RATES = (9, 12, 15, 20, 25, 30, 40)
 
 
@@ -1326,13 +1474,14 @@ def device_rate(c):
             warning = timing.warning and time.perf_counter() - timing.last < 5
     rssi = None if c.down else getattr(c, "signal_now", lambda: None)()
     return {"target": member_key(c), "fps": fps, "timingWarning": warning, "streamError": error,
-            "rssi": rssi, "signal": signal_word(rssi) if rssi is not None else None}
+            "rssi": rssi, "signal": signal_word(rssi) if rssi is not None else None, "white": white_of(c),
+            "balance": balance_of(c)}
 
 
 def frame_rates():
     rows = [{"index": i, "name": c.name, **device_rate(c)}
             for i, c in enumerate(CONTROLLERS) if c.kind == "twinkly"]
-    return {"devices": rows, "fps": max((d["fps"] for d in rows), default=None)}
+    return {"devices": rows, "fps": max((d["fps"] for d in rows), default=None), "whiteMark": white_mark()}
 
 
 def frame_rate_settings(body=None):
@@ -1355,6 +1504,140 @@ def frame_rate_settings(body=None):
                 if watch and not watch.failed:
                     STREAMER.timing.pop(c, None)
         return dict(frame_rates(), map=map_mark())
+
+
+def white_device(target):
+    """The Twinkly device a calibration is for."""
+    matches = [c for c in CONTROLLERS if getattr(c, "kind", "twinkly") == "twinkly" and member_key(c) == target]
+    if len(matches) != 1:
+        raise MapChanged("Choose the device again.")
+    return matches[0]
+
+
+WHITE_KEYS = ("on", "kelvin", "gain", "amount")
+
+
+def white_asked(body, base):
+    """The white calibration a request asks for, checked, over the one the device has."""
+    out = dict(base)
+    if "on" in body:
+        if type(body["on"]) is not bool:
+            raise StudioError("Switch the white LED on or off.")
+        out["on"] = body["on"]
+    if "kelvin" in body:
+        k = body["kelvin"]
+        if type(k) is not int or not WHITE_KELVIN[0] <= k <= WHITE_KELVIN[1] or k % 100:
+            raise StudioError("Choose a color temperature from 2000 K to 6500 K.")
+        out["kelvin"] = k
+    for key, (low, high), text in (("gain", WHITE_GAIN, "Choose a brightness from 30% to 200%."),
+                                   ("amount", (0.0, 1.0), "Choose how much white from 0% to 100%.")):
+        if key in body:
+            v = body[key]
+            if type(v) not in (int, float) or not low <= v <= high:
+                raise StudioError(text)
+            out[key] = round(float(v), 3)
+    return out
+
+
+def balance_asked(body, base):
+    """The color balance a request asks for, checked, over the one the device has."""
+    out = dict(base)
+    for key in CHANNELS:
+        if key in body:
+            v = body[key]
+            if type(v) not in (int, float) or not BALANCE_RANGE[0] <= v <= BALANCE_RANGE[1]:
+                raise StudioError("Choose %s from 30%% to 100%%." % key)
+            out[key] = round(float(v), 3)
+    return out
+
+
+def calibration_asked(c, body):
+    """(white calibration or None, color balance) a request asks for on device c."""
+    cal = white_of(c)
+    if cal is None and any(k in body for k in WHITE_KEYS):
+        raise StudioError("This device has no white LED.")
+    return (white_asked(body, cal) if cal else None), balance_asked(body, balance_of(c))
+
+
+def white_settings(body=None):
+    """The white LED of each four-color device (on or off, and calibrated) and the color balance of each Twinkly
+    device. Changing either draws the designs again."""
+    with ACTION:
+        if not SCENE.get("alive", True):                # noqa: F821
+            raise MapChanged("Choose a scene again.")
+        if body is not None:
+            c = white_device(body.get("target"))
+            cal, bal = calibration_asked(c, body)
+            changes = {}
+            if cal is not None and cal != white_of(c):
+                changes["white"] = cal
+            if bal != balance_of(c):
+                changes["balance"] = bal
+            if changes:
+                rewrite_device(c, **changes)
+                if "white" in changes:
+                    c.white = cal
+                    note("White LED of %s: %s, %d K, brightness %d%%, %d%% of the white" % (
+                        c.name, "on" if cal["on"] else "off", cal["kelvin"], round(cal["gain"] * 100), round(cal["amount"] * 100)))
+                if "balance" in changes:
+                    c.balance = tidy_balance(bal)
+                    note("Color balance of %s: red %d%%, green %d%%, blue %d%%" % (
+                        c.name, *(round(bal[k] * 100) for k in CHANNELS)))
+        return dict(frame_rates(), map=map_mark())
+
+
+def white_test_block(c, cal, bal=None):
+    """Runs of five lights, by turns the white LED alone at half and the same white made from red, green and blue:
+    calibrated well, the two look alike."""
+    wc, gains = white_light(cal), [(bal or BALANCE_DEFAULT)[k] for k in CHANNELS]
+    half = 0.5 ** 2.5                                           # half as bright as the eye sees it
+    made, w = [min(255, int(v * half * k * 255.0)) for v, k in zip(wc, gains)], int(half * 255.0)    # (gain is at most 2: never past full)
+    alone, mixed = bytes([w, 0, 0, 0]), bytes([0] + made)
+    return b"".join(alone if (i // 5) % 2 == 0 else mixed for i in range(c.leds))
+
+
+def color_test_block(c, color, cal, bal):
+    """The whole device in one color, as an effect would show it with this calibration."""
+    if not isinstance(color, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
+        raise StudioError("Choose a test color.")
+    v = int(color[1:], 16)
+    mix = device_mixer(c, cal or {"on": False}, bal, force=True)
+    return mix(((v >> 16) & 255, (v >> 8) & 255, v & 255, 0)) * c.leds
+
+
+def white_test(body):
+    """Shows a calibration test on one device while its calibration is being chosen; nothing is saved. mode "white":
+    the white LED next to red, green and blue; mode "color": the whole device in one color."""
+    action, owner = body.get("action"), body.get("owner")
+    if not isinstance(owner, str) or not re.fullmatch(r"[a-zA-Z0-9-]{8,64}", owner):
+        raise StudioError("Invalid calibration session.")
+    with MAPS_LOCK, ACTION:
+        if action == "stop":
+            if LOCATOR and LOCATOR["owner"] == owner:
+                stop_locator()
+            return {"stopped": True}
+        c = white_device(body.get("target"))
+        active = locating(c)
+        if action == "keep":
+            if not active or active["owner"] != owner:
+                raise StudioError("The test ended. Show it again to see the lights.")
+            active["until"] = time.monotonic() + LOCATOR_SECONDS
+            return {"showing": True}
+        if action != "show":
+            raise StudioError("Unknown calibration action.")
+        cal, bal = calibration_asked(c, body)
+        if body.get("mode", "white") == "color":
+            block = color_test_block(c, body.get("color"), cal, bal)
+        elif cal is None:
+            raise StudioError("This device has no white LED.")
+        else:
+            block = white_test_block(c, cal, bal)
+        if active and active["owner"] == owner:
+            active["block"] = block
+            active["until"] = time.monotonic() + LOCATOR_SECONDS
+        else:
+            start_locator(c, owner, block)
+        return {"showing": True}
 
 
 def twinkly_identity(uid):
@@ -1382,6 +1665,8 @@ def make_controller(entry):
         device.gen1 = entry.get("gen1") is True
         fps = entry.get("playbackFps")
         device.playback_fps = fps if type(fps) is int and fps in TWINKLY_RATES else None
+        device.white = tidy_white(entry.get("white"))
+        device.balance = tidy_balance(entry.get("balance"))
         protocol = entry.get("rt_version")
         device.rt_version = protocol if type(protocol) is int and protocol in (1, 2) else (2 if device.gen1 else 3)
     device.spacing = tidy_spacing(entry.get("spacing")) or 0        # the distance between its lights, where it was told
@@ -2425,6 +2710,9 @@ def map_mark(camera=False):
             fps = render_fps()
             if fps:
                 layout["playbackFps"] = fps
+            white = white_mark()
+            if white:                                       # (so a scene with no white LED keeps the mark it had)
+                layout["white"] = white
             raw = json.dumps(layout, sort_keys=True, separators=(",", ":")).encode("utf-8")
     except ValueError:
         pass
@@ -2509,6 +2797,7 @@ def layout_snapshot():
             layout["revision"] = map_mark()
             layout["memberKeys"] = [member_key(c) for c in CONTROLLERS]
             layout["playbackFps"] = render_fps()
+            layout["whiteMark"] = white_mark()
         return layout
 
 
@@ -4038,6 +4327,12 @@ def split_frames(raw):
     frames, blocks, offset, view = len(raw) // size, [], 0, memoryview(raw)
     for c in CONTROLLERS:
         per = c.leds * c.bytes_per_led
+        mix = device_mixer(c)
+        if mix:                                      # its white LED and color balance, already corrected
+            blocks.append(b"".join(mixed_frames(view[(f * total + offset) * 4:(f * total + offset + c.leds) * 4], mix)
+                                   for f in range(frames)))
+            offset += c.leds
+            continue
         block = bytearray(frames * per)
         for f in range(frames):
             start = (f * total + offset) * 4
@@ -6514,6 +6809,10 @@ def setup_save(body, register=None):
             item["binding"] = member_binding(known) if known else secrets.token_hex(16)
             if known and getattr(known, "playback_fps", None):
                 item["playbackFps"] = known.playback_fps
+            if known and getattr(known, "white", None) and item["bytes"] == 4:
+                item["white"] = known.white
+            if known and getattr(known, "balance", None):
+                item["balance"] = known.balance
             key = member_key(make_controller(item))
             device.update(member=key, offset=offset, profile="RGBW" if item["bytes"] == 4 else "RGB")
             offset += item["leds"]

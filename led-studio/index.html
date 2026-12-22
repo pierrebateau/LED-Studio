@@ -155,6 +155,7 @@
   #scene-menu .device { padding: 9px 0; border-top: 1px solid var(--line); }
   #scene-menu .frame-rate { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 6px 12px; margin-top: 8px; }
   #scene-menu .frame-rate select { min-width: 100px; }
+  #scene-menu .white-led { display: flex; justify-content: center; align-items: center; gap: 8px; margin-top: 8px; }
   #scene-menu .rate-warning:not(:empty) { display: block; margin-top: 6px; font-size: 12.5px; line-height: 1.4; color: var(--warn); }
   #scene-menu .rate-result:not(:empty) { margin-top: 6px; font-size: 13px; color: var(--mint); }
   #scene-menu .rate-result.bad { color: var(--bad); }
@@ -1949,6 +1950,48 @@
     finally { clearTimeout(timer); panel.rateRead = null; }
   }
 
+  // The white LED of a four-color device: on, it shows the white of every color. Calibrated in LED Studio.
+  function whiteLed(row, panel, s, device, scene) {
+    const label = node('label', 'white-led', 'White LED for every color');
+    const tick = node('input');
+    tick.type = 'checkbox';
+    tick.checked = device.white.on;
+    const result = node('div', 'rate-result');
+    result.setAttribute('role', 'status');
+    label.prepend(tick);
+    row.append(label, result);
+    tick.addEventListener('change', async () => {
+      const on = tick.checked, target = device.target;
+      tick.disabled = true;
+      result.classList.remove('bad');
+      result.textContent = 'Saving…';
+      const giveUp = new AbortController(), timer = setTimeout(() => giveUp.abort(), 20000);
+      try {
+        const res = await fetch('api/white', { method: 'POST', signal: giveUp.signal,
+          headers: { 'X-Scene': scene, 'Content-Type': 'application/json' }, body: JSON.stringify({ target, on }) });
+        if (res.status === 401) { location.reload(); return; }
+        if (!res.ok) { throw new Error(); }
+        const saved = (await res.json()).devices.find(d => d.target === target);
+        if (!saved || !saved.white || saved.white.on !== on) { throw new Error(); }
+        device.white = saved.white;
+        const current = state?.scene === scene && state.devices.find((d) => d.target === target);
+        if (current) { ++latest; current.white = saved.white; }  // discard a poll from before this save
+        if (panel.contains(tick)) { panel.detailsKey = detailsKey(s); }
+        result.textContent = s.effects.some((e) => e.room) ? 'Saved. Open LED Studio to update whole-scene effects.' : 'Saved';
+        redo.pending.add(scene);
+        redo.restUntil = 0;
+      } catch (err) {
+        tick.checked = device.white.on;
+        result.classList.add('bad');
+        result.textContent = 'Could not save. Reopen settings and try again.';
+      } finally {
+        clearTimeout(timer);
+        tick.disabled = false;
+        refresh();
+      }
+    });
+  }
+
   function frameRate(row, panel, s, device, scene) {
     const label = node('label', 'frame-rate', 'Frame rate');
     const select = node('select');
@@ -2037,6 +2080,7 @@
       if (s.finding && d.color) { about.unshift('ends lit ' + d.color.name); }
       row.append(top, node('div', 'hint', about.filter(Boolean).join(' · ')));
       if (d.target && d.fps) { frameRate(row, panel, s, d, id); }
+      if (d.target && d.white) { whiteLed(row, panel, s, d, id); }
       panel.append(row);
     }
     if (devices.length) {

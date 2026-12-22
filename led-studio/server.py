@@ -2250,6 +2250,26 @@ class Front(BaseHTTPRequestHandler):
             else:
                 self._send(403, {"error": "Forbidden"})
             return
+        if path in ("/api/white", "/studio/api/white", "/api/white-test", "/studio/api/white-test"):
+            # The white LED of four-color devices: on or off and its calibration, and the test shown while choosing it
+            scene = scene_named(self.headers.get("X-Scene"))
+            test = path.endswith("white-test")
+            if not scene:
+                self._send(409, {"error": "Choose a scene that is still available."})
+            elif (self.command == "GET" and not test) or (self.command == "POST" and self._own_page()):
+                engine = scene["engine"]
+                try:
+                    change = (self._json(2048) or {}) if self.command == "POST" else None
+                    self._send(200, engine.white_test(change) if test else engine.white_settings(change))
+                except engine.MapChanged as err:
+                    self._send(409, {"error": str(err)})
+                except (engine.StudioError, engine.ControllerError) as err:
+                    self._send(400, {"error": str(err)})
+                except OSError:
+                    self._send(500, {"error": "Could not save the white LED setting."})
+            else:
+                self._send(403, {"error": "Forbidden"})
+            return
         if path in ("/api/exclusions", "/studio/api/exclusions"):
             scene = scene_named(self.headers.get("X-Scene"))
             if self.command == "GET" and studio and "X-Scene" not in self.headers:

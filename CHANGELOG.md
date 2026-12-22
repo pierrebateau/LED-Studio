@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### White LED
+
+- **RGBW Twinkly lights now use their white LED for every color**, not only for whites chosen in kelvin. Warm whites, pastels and soft tints look fuller and warmer. Saved effects are drawn again once for it.
+- **Calibrate the white LED** in **Devices → Calibrate…**: the lights show runs of white LED next to the same white made from red, green and blue. Move the color and brightness sliders until they match, and choose how much of each color's white the white LED takes.
+- Switch the white LED off for a device in Studio or in the device settings on your phone to go back to the previous behavior.
+- **Balance the colors of each Twinkly controller** (RGB and RGBW): purple that looks blue, or orange that looks yellow, is fixed by lowering blue or green. The lights show a test color next to the same color on screen while you move the red, green and blue sliders.
+
 ## LED Studio v1.392 BETA8
 
 ### Performance and playback

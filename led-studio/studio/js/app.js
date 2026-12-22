@@ -10,6 +10,7 @@ import { createSolids } from './solid.js';
 import { createShows } from './shows.js';
 import { qrSvg } from './qr.js';
 import { openExclusions } from './exclusions.js';
+import { openWhiteCalibration, saveWhite } from './white.js';
 
 const VIEW_KEY = 'led-studio-view';       // the view options, remembered between visits
 try {
@@ -631,7 +632,7 @@ function showConnection() {
 let connectionSeen = '', watching = false;
 const connectionKey = list => JSON.stringify(list.map(s => [s.id, s.name, s.away || 0,
   (s.devices || []).map(d => [d.target, d.ip, d.name, d.online !== false]),
-  s.frameRates?.devices.map(d => [d.index, d.target, d.name, d.fps])]));
+  s.frameRates?.devices.map(d => [d.index, d.target, d.name, d.fps, d.white, d.balance])]));
 async function watchConnection() {
   if (watching) { return; }
   watching = true;
@@ -721,14 +722,16 @@ function drawSync() {
 // A phone or another tab can change the rate too. Only the fastest member sets the
 // shared drawing's frame count. Changing a slower member needs no new drawing.
 async function refreshRates(list) {
-  const key = JSON.stringify(list.filter(s => s.frameRates?.fps).map(s => [s.id, s.frameRates.fps]));
+  // (the white LED's calibration also changes what the designs send: they are drawn again for it as well)
+  const key = JSON.stringify(list.filter(s => s.frameRates?.fps).map(s => [s.id, s.frameRates.fps, s.frameRates.whiteMark || '']));
   const previous = publishing.rates;
   publishing.rates = key;
   if (!state.layout) { return; }
   // Scene lists and the current layout arrive independently on startup. Also
   // compare the loaded rate so a failed or out-of-order read can recover.
   const here = list.find(s => s.id === state.sceneId);
-  const changed = !state.none && here?.frameRates?.fps && here.frameRates.fps !== state.layout.playbackFps;
+  const changed = !state.none && here?.frameRates?.fps && (here.frameRates.fps !== state.layout.playbackFps ||
+    (here.frameRates.whiteMark || '') !== (state.layout.whiteMark || ''));
   const redraw = previous && previous !== key;
   if (redraw) { publishAll(); }
   if (!redraw && !changed) { return; }
@@ -740,7 +743,7 @@ async function refreshRates(list) {
     try {
       fresh = await sceneLayout(here);
       if (publishing.rateRead !== read || publishing.rates !== key || state.layout !== old ||
-          fresh.playbackFps !== here.frameRates.fps) { return; }
+          fresh.playbackFps !== here.frameRates.fps || (fresh.whiteMark || '') !== (here.frameRates.whiteMark || '')) { return; }
     } catch (err) { return; }      // Retry when the next scene list arrives.
     finally { if (publishing.rateRead === read) { publishing.rateRead = null; } }
     // Never give unsaved map edits a newer revision if the underlying map also changed.
@@ -836,6 +839,64 @@ function frameRatePicker(scene, device) {
   const wifi = el('span', { className: 'dev-wifi', id: wifiId(scene, device), hidden: true });
   showWifi(wifi, device);
   return [el('label', { className: 'dev-fps' }, 'Frame rate', pick), warning, wifi];     // the signal is shown first (CSS order)
+}
+
+// The calibration of a Twinkly device (see white.js): its color balance, and on a four-color device its white LED,
+// which shows the white of every color while it is switched on.
+function whiteControls(scene, device) {
+  const calibrate = el('button', { type: 'button', textContent: device.white ? 'Calibrate…' : 'Calibrate colors…' });
+  calibrate.title = device.white ? 'Balance red, green and blue, and calibrate the white LED, with tests on the lights.'
+    : 'Balance red, green and blue with a test on the lights, so colors look as they do on screen.';
+  if (!device.white) {
+    calibrate.addEventListener('click', async () => {
+      const result = await openWhiteCalibration(scene, device);
+      if (!result) { return; }
+      try { await whiteSaved(scene, device, result, 'colors calibrated. The designs are drawn again for it.'); }
+      finally { ++rateWrite; }
+    });
+    return [el('span', { className: 'dev-white' }), calibrate];
+  }
+  const tick = el('input', { type: 'checkbox', checked: device.white.on });
+  tick.setAttribute('aria-label', 'Use the white LED of ' + device.name + ' for every color');
+  const saved = (result, text) => whiteSaved(scene, device, result, text);
+  tick.addEventListener('change', async () => {
+    tick.disabled = true;
+    try {
+      await saved(await saveWhite(scene, device, { on: tick.checked }), tick.checked ? 'white LED used for every color.' : 'white LED only for whites chosen in kelvin.');
+    } catch (err) {
+      tick.checked = device.white.on;
+      const note = $('#device-note');
+      note.className = 'note bad';
+      note.textContent = err.message || 'Could not save the white LED setting.';
+    } finally {
+      ++rateWrite;
+      tick.disabled = false;
+    }
+  });
+  calibrate.addEventListener('click', async () => {
+    const result = await openWhiteCalibration(scene, device);
+    if (!result) { return; }
+    try { await saved(result, 'calibrated. The designs are drawn again for it.'); }
+    finally { ++rateWrite; }
+  });
+  return [el('label', { className: 'tick dev-white', title: 'Mixes the white LED into every color: warm whites and pastels come out fuller. Off, it is only used for whites chosen in kelvin in the Effect Wizard.' },
+    tick, 'White LED'), calibrate];
+}
+
+async function whiteSaved(scene, device, result, text) {
+  const row = result.devices.find(d => d.target === device.target);
+  if (!row) { throw new Error('Choose the device again.'); }
+  device.white = row.white;
+  device.balance = row.balance;
+  const current = scenes.list.find(s => s.id === scene.id);
+  if (current) {
+    current.frameRates = result;
+    if (current.maps && result.map) { current.maps.revision = result.map; }
+    await refreshRates(scenes.list);
+  }
+  const note = $('#device-note');
+  note.className = 'note good';
+  note.textContent = device.name + ' · ' + text;
 }
 
 // The effects a Twinkly controller keeps in its own memory (put there by the Twinkly app or by LED Studio): read
@@ -965,7 +1026,8 @@ function drawDevices() {
         nameField(d.name, 'Name of this device', (name) => renameDevice(s, d, name)),
         el('span', { className: 'dev-info', textContent: `${d.leds.toLocaleString()} lights · ${d.type === 'hue' ? 'Hue area' : d.type === 'govee' ? 'Govee light' : d.kind} · ${String(d.ip).split('#')[0]}` }),
         d.online === false ? el('span', { className: 'dev-away', title: 'It is not answering. Check it is powered on and connected to WiFi; it is picked up again by itself when it comes back.', textContent: 'Not connected' }) : '',
-        ...(rate ? frameRatePicker(s, rate) : [])));
+        ...(rate ? frameRatePicker(s, rate) : []),
+        ...(rate ? whiteControls(s, rate) : [])));
       if (rate) { card.append(storedEffectsBox(s, rate)); }
     }
     card.append(mapBox);
@@ -2945,6 +3007,13 @@ async function remove() {
 
 const wizard = createWizard({
   currentDevice: () => scenes.current,
+  // The calibration of this scene's lights, for the codes beside a color: the white LED of a four-color device
+  // (or on: false) and the color balance; or null for lights LED Studio does not calibrate.
+  whiteLed() {
+    const here = scenes.list.find(x => x.id === state.sceneId);
+    const d = here?.frameRates?.devices.find(row => row.white) || here?.frameRates?.devices.find(row => row.balance);
+    return d ? Object.assign({ name: d.name, on: false }, d.white || {}, { balance: d.balance }) : null;
+  },
   $, el, NAME_RE, cats, confirmDelete, withPin, previewOf, paintThumb,
   rearranged,                                               // a kept scene was loaded: the arrangement in use has changed
   treeSay(text) { setTreeStatus(text, 'warn'); },
