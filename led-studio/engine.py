@@ -1615,11 +1615,22 @@ class OutputTiming:
 class FeedStats:
     """Count complete sends separately from scheduler ticks. UDP can't tell us what a light displayed."""
 
+    HICCUP = 2.0        # a gap between two sends this many frames long is written down, even without Detailed logging
+    HICCUP_QUIET = 10.0  # seconds between two such lines for one output; the ones in between are counted
+
     def __init__(self, now, timing=None):
         self.timing = timing if timing is not None else {}
         self.last = now
         self.sent_at = [now] * len(CONTROLLERS)
+        # Per output, what happened since its last completed send: the reasons a gap can have.
+        self.between = [self.fresh() for c in CONTROLLERS]
+        self.hiccup_at = [None] * len(CONTROLLERS)
+        self.hushed = [0] * len(CONTROLLERS)
         self.reset(now)
+
+    @staticmethod
+    def fresh():
+        return dict(skipped=0, limited=0, error=0, late=0.0, drawing=0.0, sending=0.0)
 
     def reset(self, now):
         self.since = now
@@ -1639,9 +1650,23 @@ class FeedStats:
             return now
         return due
 
-    def record(self, index, result, fps=None):
+    def record(self, index, result, fps=None, why=None):
+        """why, from the feed: period (the seconds one frame should take), late (how long after its deadline the
+        frame was started), drawing and sending (how long each took). With it, a long gap is written down."""
         counts = self.outputs[index]
         c = CONTROLLERS[index]
+        between = self.between[index]
+        if result in ("skipped", "limited", "error"):
+            between[result] += 1
+        if why:
+            for part in ("late", "drawing", "sending"):
+                between[part] = max(between[part], why.get(part, 0.0))
+        if result == "sent" and why and why.get("period"):
+            gap = time.perf_counter() - self.sent_at[index]
+            if gap > why["period"] * self.HICCUP:
+                self.hiccup(index, gap, why["period"])
+        if result == "sent":
+            self.between[index] = self.fresh()
         if result == "skipped" or (not fps and result != "error"):
             # A skipped frame breaks a timing sample but says nothing about
             # whether a failed socket has recovered.
@@ -1666,6 +1691,38 @@ class FeedStats:
                 else:
                     watch.sent(now)
         counts[result] += 1
+
+    def hiccup(self, index, gap, period):
+        """One line for a send that came too long after the one before it, with what this server saw in between.
+        A light can still stutter without one: UDP lost on the WiFi is never seen here."""
+        now = time.perf_counter()
+        last = self.hiccup_at[index]
+        if last is not None and now - last < self.HICCUP_QUIET:
+            self.hushed[index] += 1
+            return
+        self.hiccup_at[index] = now
+        b, ms = self.between[index], lambda s: round(s * 1000)
+        reasons = []
+        if b["error"]:
+            reasons.append("%d sends failed (the network refused them)" % b["error"])
+        if b["skipped"]:
+            reasons.append("%d frames skipped (the light was being asked something, or signing in again)" % b["skipped"])
+        if b["limited"]:
+            reasons.append("%d frames held back by the light's own rate limit" % b["limited"])
+        if b["late"] > period:
+            reasons.append("the feed started a frame %d ms late (this computer or Python paused)" % ms(b["late"]))
+        if b["drawing"] > period:
+            reasons.append("preparing a frame took %d ms" % ms(b["drawing"]))
+        if b["sending"] > period:
+            reasons.append("handing a frame to the network took %d ms" % ms(b["sending"]))
+        hushed, self.hushed[index] = self.hushed[index], 0
+        c = CONTROLLERS[index]
+        note("Hiccup on output %d %s (%s): %d ms between two frames, %d ms expected. %s. Longest wait %d ms, drawing %d ms, sending %d ms%s%s" % (
+            index + 1, c.kind, getattr(c, "name", "?"), ms(gap), ms(period),
+            ("; ".join(reasons)[:1].upper() + "; ".join(reasons)[1:]) if reasons else "No cause seen in this server",
+            ms(b["late"]), ms(b["drawing"]), ms(b["sending"]),
+            "; %d more since the last such line" % hushed if hushed else "",
+            "; WiFi signal %d dBm (%s)" % (c.signal_now(), signal_word(c.signal_now())) if getattr(c, "signal_now", lambda: None)() is not None else ""))
 
     def log(self, now, cur, nxt, rates=None):
         seconds = now - self.since
@@ -2013,6 +2070,7 @@ class Streamer:
                 # equal 66.7 ms gaps. Dropping every fourth tick would alternate 50 and 100 ms.
                 # Group near-identical deadlines to absorb floating-point rounding.
                 active = [i for i, deadline in enumerate(deadlines) if deadline <= now + 1e-6]
+                scheduled = {ci: deadlines[ci] for ci in active}     # before catching up moves them: for hiccups
                 fastest = rates.index(max(rates))
                 for ci in active:
                     if ci == fastest:             # keep feed diagnostics on the fastest output's clock
@@ -2102,6 +2160,7 @@ class Streamer:
                     if c in failures or not c.ready():
                         stats.record(ci, "skipped")
                         continue
+                    began = time.perf_counter()
                     # Sample the same animation clock at the device's own deadline.
                     # Blend across source frames when a device's rate differs from the recording.
                     elapsed = clock.at(deadlines[ci])
@@ -2115,7 +2174,12 @@ class Streamer:
                         else:
                             keep = 256 - weight
                             block = bytes((x * keep + y * weight) >> 8 for x, y in zip(block, other))
-                    stats.record(ci, send(c, output_frame(c, block)), rates[ci] if cur.get("liveFps") else None)
+                    block = output_frame(c, block)
+                    sending = time.perf_counter()
+                    result = send(c, block)
+                    why = dict(period=1.0 / rates[ci], late=max(0.0, began - scheduled[ci]),
+                               drawing=sending - began, sending=time.perf_counter() - sending)
+                    stats.record(ci, result, rates[ci] if cur.get("liveFps") else None, why)
                 # If someone picked an effect in the Twinkly app, the leader has left live mode: step aside.
                 # Asked in the background every few seconds, so a slow or missing leader never stalls the feed.
                 if check is not None and check.done():

@@ -134,6 +134,33 @@ class Playback(unittest.TestCase):
         stats.log(self.now, self.design(20), None)
         self.assertIn("longest gap 30050 ms", self.e.note.call_args.args[0])
 
+    def test_hiccup_is_written_with_its_cause_and_quieted(self):
+        stats = self.e.FeedStats(self.now)
+        quick = dict(period=.05, late=0.0, drawing=.001, sending=.001)
+        self.now += .05
+        stats.record(0, "sent", None, quick)
+        self.e.note.reset_mock()
+        stats.record(0, "skipped", None, quick)
+        self.now += .4
+        stats.record(0, "sent", None, dict(quick, late=.3))
+        text = self.e.note.call_args.args[0]
+        self.assertIn("Hiccup on output 1 twinkly", text)
+        self.assertIn("400 ms between two frames, 50 ms expected", text)
+        self.assertIn("1 frames skipped", text)
+        self.assertIn("started a frame 300 ms late (this computer or Python paused)", text)
+        self.assertNotIn("logging", text)
+        self.e.note.reset_mock()
+        self.now += .3
+        stats.record(0, "sent", None, quick)       # within ten seconds: counted, not written
+        self.e.note.assert_not_called()
+        self.now += 10
+        stats.record(0, "sent", None, quick)
+        self.assertIn("1 more since the last such line", self.e.note.call_args.args[0])
+        self.e.note.reset_mock()
+        self.now += .06
+        stats.record(0, "sent", None, quick)       # an ordinary gap
+        self.e.note.assert_not_called()
+
     def join(self):
         with patch.object(self.server.threading, "Thread", side_effect=lambda target, daemon: Mock(start=target)):
             self.server.set_sync("main", 1)
