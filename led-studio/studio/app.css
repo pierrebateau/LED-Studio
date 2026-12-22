@@ -395,6 +395,20 @@ dl.about dd { margin: 0; overflow-wrap: anywhere; }
 .dev-fps select:disabled { opacity: .5; cursor: wait; }
 .dev-rate-warning { flex-basis: 100%; text-align: right; color: var(--warn); font-size: 12.5px; line-height: 1.4; }
 .dev-rate-warning:empty { display: none; }
+.dev-wifi { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; color: var(--muted); font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.dev-wifi[hidden] { display: none; }
+.dev-wifi { order: 1; }
+.dev-fps { order: 2; }
+.dev-rate-warning { order: 3; }
+.dev-row:has(.dev-wifi:not([hidden])) .dev-fps { margin-left: 0; }
+.dev-wifi-bars { display: inline-flex; align-items: flex-end; gap: 2px; height: 12px; }
+.dev-wifi-bars i { width: 3px; border-radius: 1px; background: var(--line); }
+.dev-wifi-bars i:nth-child(1) { height: 4px; } .dev-wifi-bars i:nth-child(2) { height: 6px; }
+.dev-wifi-bars i:nth-child(3) { height: 9px; } .dev-wifi-bars i:nth-child(4) { height: 12px; }
+.dev-wifi-bars i.on { background: var(--mint); }
+.dev-wifi.level-weak .dev-wifi-bars i.on { background: var(--warn); }
+.dev-wifi.level-very-weak .dev-wifi-bars i.on { background: var(--bad); }
+.dev-wifi.level-weak, .dev-wifi.level-very-weak { color: var(--warn); }
 #device-note { max-width: 860px; margin-top: 12px; color: var(--muted); font-size: 12.5px; min-height: 18px; }
 #device-note.good { color: var(--mint); }
 #device-note.bad { color: var(--bad); }

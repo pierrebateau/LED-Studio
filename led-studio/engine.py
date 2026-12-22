@@ -547,6 +547,36 @@ class Controller:
         self.call("POST", "movies/current", {"id": self.stored_id(uid) if local_id is None else local_id})
         self.call("POST", "led/mode", {"mode": "movie"})
 
+    rssi = None             # the WiFi signal it last reported, in dBm (None: not asked, or it does not say)
+    rssi_at = None          # time.monotonic() of that report
+    rssi_logged = (None, None)   # (the value, when) last written to the log
+    rssi_unknown = False    # it answered without a signal, or refused the question: not asked again
+
+    def read_signal(self):
+        """Asks how well it hears the WiFi (network/status, station.rssi: newer firmware says, older does not).
+        Returns the value in dBm, or None. Notes it in the log when it has moved by 5 dB or more, and every ten
+        minutes otherwise, so a stutter can be set beside the signal at the time."""
+        station = (self.call("GET", "network/status").get("station") or {})
+        value = station.get("rssi")
+        if type(value) is not int or not -120 < value < 0:
+            self.rssi_unknown = True
+            note("%s (%s) does not report its WiFi signal" % (self.name, self.ip), detail=True)
+            return None
+        now = time.monotonic()
+        self.rssi, self.rssi_at = value, now
+        last, when = self.rssi_logged
+        if last is None or abs(value - last) >= 5 or now - when >= 600:
+            self.rssi_logged = (value, now)
+            note("%s (%s): WiFi signal %d dBm (%s)%s" % (self.name, self.ip, value, signal_word(value),
+                                                          "" if last is None else ", was %d dBm" % last))
+        return value
+
+    def signal_now(self):
+        """The last signal reported, if it is recent enough to go by (a few minutes), else None."""
+        if self.rssi is None or self.rssi_at is None or time.monotonic() - self.rssi_at > SIGNAL_EVERY * 4:
+            return None
+        return self.rssi
+
     def describe(self):
         """A line for the problem report: what the device says it is, asked just now."""
         if self.down:
@@ -1219,7 +1249,9 @@ def device_rate(c):
             error = "Could not send frames to this device."
         elif timing and timing.fps == fps:
             warning = timing.warning and time.perf_counter() - timing.last < 5
-    return {"target": member_key(c), "fps": fps, "timingWarning": warning, "streamError": error}
+    rssi = None if c.down else getattr(c, "signal_now", lambda: None)()
+    return {"target": member_key(c), "fps": fps, "timingWarning": warning, "streamError": error,
+            "rssi": rssi, "signal": signal_word(rssi) if rssi is not None else None}
 
 
 def frame_rates():
@@ -3218,6 +3250,14 @@ def follow(c):
     return True
 
 
+SIGNAL_EVERY = 60          # seconds between two questions about a Twinkly's WiFi signal
+
+
+def signal_word(rssi):
+    """The WiFi signal in a word, as phones show it in bars."""
+    return "strong" if rssi >= -55 else "good" if rssi >= -67 else "weak" if rssi >= -75 else "very weak"
+
+
 HEALTH_EVERY = number(os.environ.get("LED_STUDIO_HEALTH_EVERY"), 15, 1, 600)      # seconds between looks at the devices (shorter for tests)
 
 
@@ -3315,6 +3355,14 @@ def health():
                         c.check()
                 except ControllerError:
                     pass
+                # Its WiFi signal, now and then: shown in LED Studio beside the device, and noted in the log.
+                # (Every few turns, from the fourth on: never in the same breath as bringing a device back.)
+                if (c.kind == "twinkly" and not c.down and not getattr(c, "gen1", False) and not c.rssi_unknown
+                        and turn % max(1, round(SIGNAL_EVERY / HEALTH_EVERY)) == 0):
+                    try:
+                        c.read_signal()
+                    except ControllerError:
+                        c.rssi_unknown = not c.down     # it answered, but refused: an older firmware
         except Exception as e:                   # never let one bad moment stop the checking
             note("The check on the devices hit an error:" + chr(10) + traceback.format_exc())
 

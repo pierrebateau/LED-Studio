@@ -647,6 +647,8 @@ async function watchConnection() {
     for (const device of scene.frameRates?.devices || []) {
       const warning = document.getElementById(rateWarningId(scene, device));
       if (warning) { showRateWarning(warning, device); }
+      const wifi = document.getElementById(wifiId(scene, device));
+      if (wifi) { showWifi(wifi, device); }
     }
   }
   const seen = connectionKey(got.scenes);
@@ -760,6 +762,25 @@ async function refreshRates(list) {
 }
 
 const rateWarningId = (scene, device) => 'rate-warning-' + scene.id + '-' + device.target;
+const wifiId = (scene, device) => 'wifi-' + scene.id + '-' + device.target;
+// The WiFi signal the device last reported, in bars as a phone shows them, with the number for those who want it.
+const wifiBars = { strong: 4, good: 3, weak: 2, 'very weak': 1 };
+function showWifi(badge, device) {
+  const known = typeof device.rssi === 'number' && wifiBars[device.signal];
+  const text = known ? `WiFi ${device.signal} · ${device.rssi} dBm` : '';
+  if (badge.wifiText === text) { return; }
+  badge.wifiText = text;
+  badge.textContent = '';
+  badge.hidden = !known;
+  if (!known) { return; }
+  const bars = el('span', { className: 'dev-wifi-bars' });
+  for (let i = 1; i <= 4; i++) { bars.append(el('i', { className: i <= wifiBars[device.signal] ? 'on' : '' })); }
+  badge.append(bars, el('span', { textContent: text }));
+  badge.className = 'dev-wifi level-' + device.signal.replace(' ', '-');
+  badge.title = device.signal === 'weak' || device.signal === 'very weak'
+    ? 'A weak WiFi signal can make the lights stutter. Move the router or the controller closer, or lower the frame rate.'
+    : 'The WiFi signal this controller reports. Read about once a minute.';
+}
 const frameRateOptions = [9, 12, 15, 20, 25, 30, 40];
 function showRateWarning(warning, device) {
   let text = device.timingWarning ? 'Frame timing issues detected.' : '';
@@ -812,7 +833,9 @@ function frameRatePicker(scene, device) {
       await loadScenes();
     }
   });
-  return [el('label', { className: 'dev-fps' }, 'Frame rate', pick), warning];
+  const wifi = el('span', { className: 'dev-wifi', id: wifiId(scene, device), hidden: true });
+  showWifi(wifi, device);
+  return [el('label', { className: 'dev-fps' }, 'Frame rate', pick), warning, wifi];     // the signal is shown first (CSS order)
 }
 
 // The Devices page: every scene and the devices in it, each with a name of your own. These names are what the
