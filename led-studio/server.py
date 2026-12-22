@@ -82,7 +82,7 @@ EFFECTS_LOCK = threading.RLock()   # all scenes use the same script folder and d
 SCENES = []                 # [{"id", "name", "engine"}]: "engine" is that scene's own copy of engine.py
 SCENE_ID = re.compile(r"^[a-z0-9]{1,16}$")
 SYNC = {}                   # scene id -> its sync group (1, 2, 3...). Scenes with the same number play in step.
-SYNCED_ACTIONS = ("/api/play", "/api/power", "/api/brightness", "/api/speed", "/api/playlist", "/api/transition", "/api/sleep")
+SYNCED_ACTIONS = ("/api/play", "/api/color", "/api/power", "/api/brightness", "/api/speed", "/api/playlist", "/api/transition", "/api/sleep")
 SYNC_ORDER = threading.Lock()      # order requests before their background work, never across I/O
 
 
@@ -694,7 +694,7 @@ def save_group_speed(scene, other):
 def reserve_action(scene, path, source=None, observe=False, stop=False):
     """Called under SYNC_ORDER. Recheck under the scene's ACTION after potentially slow lookups.
     Playback commands supersede one another. A brightness change must not cancel a pending play."""
-    key = "playback" if path in ("/api/play", "/api/power", "/api/playlist") else path
+    key = "playback" if path in ("/api/play", "/api/color", "/api/power", "/api/playlist") else path
     commands = scene.setdefault("commands", {})
     if not observe:
         commands[key] = object()
@@ -872,6 +872,8 @@ def set_sync(scene_id, group):
                 steps.append(("/api/playlist", {"ids": list(lead.STREAMER.playlist), "seconds": int(lead.STREAMER.seconds), "on": True}, playback))
         elif playing and lead.DESIGN_ID.match(playing):
             steps.append(("/api/play", {"id": playing, "library": True}, playback))
+        elif playing == lead.COLOR_ID:
+            steps.append(("/api/color", {"color": lead.chosen_color()}, playback))
 
         def fall_in():
             for path, body, current in steps:
@@ -930,7 +932,7 @@ def change_scenes(body):
 # It never holds a PIN: a request is noted by its address, never by what was sent with it.
 
 VERSION = "1.392"                # of LED Studio as a whole. windows/setup/Setup.cs carries the same number.
-BETA = "BETA8"            # empty for a finished version
+BETA = "BETA9"            # empty for a finished version
 VERSION_SHOWN = VERSION + (" " + BETA if BETA else "")
 LOG_DIR = os.path.join(os.path.abspath(MAIN_DATA), "logs")
 LOG_FILE = os.path.join(LOG_DIR, "led-studio.log")

@@ -1843,6 +1843,9 @@ def on_all(fn, controllers=None):
 ENDS_ID = "ENDS"            # not a design id, so it can never be mistaken for one in the library
 PREVIEW_ID = "PREVIEW"      # what LED Studio is trying out on the tree; held in memory, never in the library
 PREVIEW = {"design": None, "beat": 0.0, "since": 0.0, "session": "", "cancelled": []}
+COLOR_ID = "COLOR"          # every light in one color, chosen on the Remote; the color is kept in this scene's memory
+COLOR = re.compile(r"#[0-9a-fA-F]{6}\Z")
+COLOR_DEFAULT = "#ffb16e"   # the 3000 K warm white, until another color is chosen
 END_LEDS = 3                # how many lights to light at the far end of each strand
 # name, the color as the page shows it, and the values sent to the lights for it
 END_COLORS = [("red", "#ff3b30", (255, 0, 0)), ("green", "#30d158", (0, 255, 0)), ("blue", "#3b82ff", (0, 19, 255)),
@@ -1893,6 +1896,24 @@ def ends_design():
         starts.append(len(data))
         data += block
     return {"id": ENDS_ID, "frames": 1, "fps": 4.0, "data": bytes(data), "starts": starts}
+
+
+def chosen_color():
+    """The color last chosen on the Remote for this scene, as #rrggbb."""
+    color = recall().get("color")
+    return color.lower() if isinstance(color, str) and COLOR.match(color) else COLOR_DEFAULT
+
+
+def color_design():
+    """A still picture: every light of the scene in the chosen color, as the eye should see it. It goes the same way
+    as a Studio frame does, so each device's white LED and color balance are used as calibrated."""
+    v = int(chosen_color()[1:], 16)
+    blocks, _ = split_frames(bytes(((v >> 16) & 255, (v >> 8) & 255, v & 255, 0)) * sum(c.leds for c in CONTROLLERS))
+    starts, at = [], 0
+    for block in blocks:
+        starts.append(at)
+        at += len(block)
+    return {"id": COLOR_ID, "frames": 1, "fps": 12.0, "data": b"".join(blocks), "starts": starts, "liveFps": render_fps()}
 
 
 # ---------- the library: designs kept here and played by streaming ----------
@@ -2249,6 +2270,8 @@ class Streamer:
     def load(uid):
         if uid == ENDS_ID:
             return ends_design()
+        if uid == COLOR_ID:
+            return color_design()
         if uid == PREVIEW_ID:
             if not PREVIEW["design"]:
                 raise ValueError("nothing to preview")
@@ -2361,7 +2384,7 @@ class Streamer:
         """Starts streaming a design, or fades to it if something is already streaming."""
         if not SCENE.get("alive", True):  # noqa: F821
             return ["Choose a scene again."]
-        if uid not in (ENDS_ID, PREVIEW_ID) and not in_room() and room_design(uid):
+        if uid not in (ENDS_ID, PREVIEW_ID, COLOR_ID) and not in_room() and room_design(uid):
             return ["These lights are outside the scene."]
         if not CONTROLLERS:
             return ["The lights have not been set up yet. Open LED Studio on a computer to set them up."]
@@ -2568,7 +2591,7 @@ class Streamer:
                         else:
                             scene_from = now
                             self.error = "No other playlist effects are available on these lights."
-                    if want and (want != cur["id"] or want == PREVIEW_ID):       # a new preview replaces the one showing
+                    if want and (want != cur["id"] or want in (PREVIEW_ID, COLOR_ID)):  # a new preview, or color, replaces the one showing
                         try:
                             nxt, fade_from = loaded or self.load(want), now
                             nxt_origin = clock.origin if synced else elapsed
@@ -3263,6 +3286,7 @@ def get_state(redraw_only=False):
             "brightness": brightness, "speed": round(STREAMER.speed * 100),
             "can_speed": current in library_ids,          # speed only applies to designs this program streams
             "favorites": [f for f in recall().get("favorites", []) if isinstance(f, str)],
+            "color": chosen_color(),                      # the color the Remote's Color tab shows on the lights
             "paused": paused()}
 
 
@@ -4179,6 +4203,19 @@ def play(uid, library=None, current=None):
         return playback_result(errors + lead_errors, current)
 
 
+def play_color(color, current=None):
+    """Every light of the scene in one color (#rrggbb). Choosing it again with another color fades over to that."""
+    with ACTION:
+        if current and not current():
+            return []
+        if not SCENE.get("alive", True):  # noqa: F821
+            return ["Choose a scene again."]
+        pl = saved_playlist()
+        pl["on"] = False                        # like choosing a single design, it ends the playlist
+        remember(color=color.lower())
+        return playback_result(STREAMER.play(COLOR_ID, save={"library": COLOR_ID, "playlist": pl}), current)
+
+
 # ---------- keeping an LED Studio effect on the Twinkly controllers themselves ----------
 # A stored copy plays from the controller's own memory, without this server. The controllers only offer to delete
 # every stored effect at once (the Twinkly app's too), so this program adds effects and never deletes any.
@@ -4398,7 +4435,7 @@ def power(turn_on, current=None):
         last = recall().get("library")
         if turn_on and pl["on"]:
             return _set_playlist(pl["ids"], pl["seconds"], True, pl["list"], current=current)
-        if turn_on and last and os.path.exists(os.path.join(LIBRARY, last + ".bin")):
+        if turn_on and last and (last == COLOR_ID or os.path.exists(os.path.join(LIBRARY, last + ".bin"))):
             return playback_result(STREAMER.play(last, save={"library": last}), current)
         if turn_on and native_blocked():
             return ["Choose an LED Studio effect to turn on the lights with excluded LEDs kept dark."]
@@ -7309,6 +7346,8 @@ def apply_action(path, body, current=None):
         if "library" in body and not isinstance(body["library"], bool):
             return None
         return play(body["id"], body.get("library"), current)
+    if path == "/api/color" and isinstance(body.get("color"), str) and COLOR.match(body["color"]):
+        return play_color(body["color"], current)
     if path == "/api/power" and isinstance(body.get("on"), bool):
         return power(body["on"], current)
     if path == "/api/brightness" and isinstance(body.get("value"), (int, float)) and 1 <= body["value"] <= 100:
@@ -7848,7 +7887,7 @@ def resume():
     if not setup or memory.get("playing") is False:
         return
     last, pl = memory.get("library"), saved_playlist()
-    if not pl["on"] and (not last or not os.path.exists(os.path.join(LIBRARY, last + ".bin"))):
+    if not pl["on"] and (not last or (last != COLOR_ID and not os.path.exists(os.path.join(LIBRARY, last + ".bin")))):
         return
     time.sleep(3)
     try:
@@ -8112,7 +8151,7 @@ def stop():
 # for every frame or every time a page asks how things are, which would bury everything else.
 TRACE = logbook.tracer(lambda text, detail, where: note(text, detail, where), expected=(ControllerError, StudioError))
 logbook.trace_all(globals(), (
-    "apply_action", "play", "power", "set_brightness", "set_speed", "set_playlist", "set_transition", "set_sleep", "set_schedule", "run_scheduled",
+    "apply_action", "play", "play_color", "power", "set_brightness", "set_speed", "set_playlist", "set_transition", "set_sleep", "set_schedule", "run_scheduled",
     "find_ends", "set_hidden", "set_favorite", "borrow_tree", "return_tree", "save_design", "make_backup", "restore_backup",
     "studio_preview", "studio_stop", "studio_send_design", "studio_remove_design", "studio_save_layout", "store_preview",
     "setup_find", "setup_read", "setup_describe", "setup_hue_find", "setup_hue_pair", "setup_hue_areas", "setup_hue_read", "setup_govee_find",

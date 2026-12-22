@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## LED Studio v1.392 BETA9
+
+### Phone
+
+- **One color for all lights**: the new **Color** tab on your phone puts every light of the scene in one color. Tap one of the colors, or choose your own with **Your own color**; the lights fade over to it. It uses each device's white LED and color balance as calibrated, brightness works as usual, and scenes in sync take the same color. After switching the lights off and on, or restarting LED Studio, the color comes back.
 
 ### White LED
 
