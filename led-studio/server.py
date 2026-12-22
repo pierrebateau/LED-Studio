@@ -193,6 +193,7 @@ def load_engine(scene, start=True):
                     "schedule_mark": lambda entries: schedule_mark(scene, entries),
                     "log": log,
                     "hue_keys": hue_keys,
+                    "paused": lambda: PAUSED["on"],
                     "scene_mark": scene_mark,
                     "room_fps": room_fps,
                     "in_room": lambda: in_room(scene["id"]),
@@ -1827,6 +1828,27 @@ def set_pin(body):
 
 DEFAULT_PORT = 8080
 PORTS = {"remote": DEFAULT_PORT, "studio": DEFAULT_PORT}
+PAUSED = {"on": False}      # LED Studio leaves every light alone, for its own app (kept in server-settings.json)
+PAUSE_LOCK = threading.Lock()
+
+
+def set_pause(on, who):
+    """Pauses LED Studio, or resumes it, for every scene. Pausing stops the feeds first and then lets go of the
+    lights; resuming lets each scene carry on with what it played (see set_paused in engine.py)."""
+    with PAUSE_LOCK:
+        if PAUSED["on"] == on:
+            return
+        keep_settings(paused=on)
+        log("LED Studio %s by %s" % ("paused" if on else "resumed", who))
+        if not on:
+            PAUSED["on"] = False
+        engines = [s["engine"] for s in list(SCENES) if "engine" in s]
+        threads = [threading.Thread(target=e.set_paused, args=(on,), daemon=True) for e in engines]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(20)
+        PAUSED["on"] = on
 LISTENERS = {}              # port -> the server listening on it
 PENDING = {}                # a change waiting to be confirmed: {"remote", "studio", "opened": [ports], "timer"}
 FIXED_PORT = option("port", None)       # given when the server was started: the Advanced page cannot change it
@@ -2267,6 +2289,15 @@ class Front(BaseHTTPRequestHandler):
                 note_page(self, body, studio)
             self._send(200 if body is not None else 400, {"ok": body is not None})
             return
+        if path in ("/api/pause", "/studio/api/pause"):
+            if self.command == "POST":
+                body = self._json(400) if self._own_page() else None
+                if body is None or not isinstance(body.get("on"), bool):
+                    self._send(400, b"Bad request.", "text/plain; charset=utf-8")
+                    return
+                set_pause(body["on"], self.client_address[0])
+            self._send(200, {"paused": PAUSED["on"]})
+            return
         if path == "/studio/api/logging":
             if self.command == "POST":
                 body = self._json(400) if self._own_page() else None
@@ -2573,6 +2604,7 @@ if __name__ == "__main__":
     try:
         settings()                  # even when a command-line port overrides the saved ports
         remote, studio = saved_ports()
+        PAUSED["on"] = settings().get("paused") is True
     except RecoveryError as err:
         sys.exit(str(err))
     opened, problem = listen([remote, studio])              # before anything else: if another copy is running, stop here
@@ -2599,6 +2631,8 @@ if __name__ == "__main__":
     for s in SCENES:
         lights = sum(c.leds for c in s["engine"].CONTROLLERS)
         print('Scene "%s": %s' % (s["name"], "%d lights on %d controllers" % (lights, len(s["engine"].CONTROLLERS)) if lights else "not set up yet"), flush=True)
+    if PAUSED["on"]:
+        print("LED Studio is paused: it leaves the lights to their own apps until it is resumed (Remote or LED Studio)", flush=True)
     print("The Remote is on port %d; LED Studio on port %d at /studio/" % (remote, studio), flush=True)
     if SECURE["port"]:
         print("The Remote is also on the secure port %d (https), for mapping the lights with a phone's camera" % SECURE["port"], flush=True)

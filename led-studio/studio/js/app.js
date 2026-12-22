@@ -1545,6 +1545,33 @@ function bindAdvanced() {
 
 // ---------- light or dark ----------
 
+// Pausing LED Studio, for every scene: it lets go of the lights and asks them nothing, so that their own apps
+// (the Twinkly app) can use them. The Remote has the same switch, so the state is read again now and then.
+function showPause(on) {
+  const button = $('#pause-toggle');
+  button.setAttribute('aria-pressed', String(on));
+  $('#pause-label').textContent = on ? 'Paused · Resume LED Studio' : 'Pause LED Studio';
+}
+async function readPause() {
+  try { showPause(!!(await (await fetch('api/pause')).json()).paused); } catch (err) { /* an older server: no pause */ }
+}
+function bindPause() {
+  const button = $('#pause-toggle');
+  button.addEventListener('click', async () => {
+    const on = button.getAttribute('aria-pressed') !== 'true';
+    if (on && !await ask('Pause LED Studio? It stops playing and leaves the lights to their own apps, such as the Twinkly app, until you resume it. Timers do not run while it is paused.', { yes: 'Pause' })) { return; }
+    button.disabled = true;
+    try {
+      const res = await fetch('api/pause', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ on }) });
+      if (!res.ok) { throw new Error(await res.text()); }
+      showPause(!!(await res.json()).paused);
+    } catch (err) { await tell(err.message || 'That did not go through.'); }
+    finally { button.disabled = false; }
+  });
+  readPause();
+  setInterval(() => { if (!document.hidden) { readPause(); } }, 10000);
+}
+
 function bindTheme() {
   const root = document.documentElement;
   const label = () => { $('#theme-label').textContent = root.dataset.theme === 'light' ? 'Dark mode' : 'Light mode'; };
@@ -2997,6 +3024,7 @@ async function init() {
   try { setup = await (await fetch('api/setup/status')).json(); } catch (err) { /* an older server: carry on as before */ }
   $('#setup-open').addEventListener('click', () => openSetup(setup, false));
   bindTheme();
+  bindPause();
   fetchScenes();
   loadPorts();
   $('#scene-pick').addEventListener('change', () => switchScene($('#scene-pick').value));

@@ -186,6 +186,15 @@ class ControllerError(Exception):
     pass
 
 
+PAUSED_TEXT = "LED Studio is paused, so the lights are left to their own apps. Resume LED Studio first."
+
+
+def paused():
+    """True while LED Studio is paused (server.py, for every scene): it leaves the lights alone completely, so that
+    their own apps can use them. Signing in to a Twinkly would end the Twinkly app's session, so nothing is asked."""
+    return bool(SCENE.get("paused", lambda: False)())          # noqa: F821
+
+
 class SignInError(ControllerError):
     """Sign-in failed before the controller could be asked for anything else."""
 
@@ -369,6 +378,8 @@ class Controller:
         A device that did not answer last time (unplugged, out of range) is not asked again from here: the call
         fails at once, so the devices that are there carry on and nobody waits. health() tries it again in the
         background (probe=True) and clears the flag as soon as it answers."""
+        if paused():
+            raise ControllerError(PAUSED_TEXT)
         if self.down and not probe:
             raise ControllerError("%s is not answering" % self.name)
         with self.lock:
@@ -2614,7 +2625,7 @@ def get_state(redraw_only=False):
     def read(c):
         return c.status(c is CONTROLLERS[0])
 
-    results, errors = on_all(read)
+    results, errors = ({}, []) if paused() else on_all(read)
     errors = list(dict.fromkeys(errors))            # each problem once
     expires, problem = SCENE.get("sync_problem", (0, ""))
     if expires > time.monotonic():
@@ -2646,7 +2657,8 @@ def get_state(redraw_only=False):
     if finding or previewing:
         current = None
     devices = [{"name": d["name"], "product": d["product"], "leds": d["leds"], "kind": d["kind"], "strands": len(d["strands"]),
-                "color": {"name": d["color"][0], "css": d["color"][1]} if d["color"] else None, "online": c in results}
+                "color": {"name": d["color"][0], "css": d["color"][1]} if d["color"] else None,
+                "online": c in results or (paused() and not c.down)}
                for c, d in zip(CONTROLLERS, TREE)]
     for c, device in zip(CONTROLLERS, devices):
         if c.kind == "twinkly":
@@ -2686,7 +2698,8 @@ def get_state(redraw_only=False):
             "map": here,                                  # which map that is: a page drawing designs again stops if it changes
             "brightness": brightness, "speed": round(STREAMER.speed * 100),
             "can_speed": current in library_ids,          # speed only applies to designs this program streams
-            "favorites": [f for f in recall().get("favorites", []) if isinstance(f, str)]}
+            "favorites": [f for f in recall().get("favorites", []) if isinstance(f, str)],
+            "paused": paused()}
 
 
 BORROWED = {}           # what the tree was doing before a tool (strand ends, the studio's preview) took it over
@@ -2910,6 +2923,14 @@ def clockwork():
             return
         try:
             studio_watch()
+            if paused():
+                if time.strftime("%Y-%m-%d %H:%M") != fired:
+                    fired = time.strftime("%Y-%m-%d %H:%M")
+                    today = time.localtime().tm_wday
+                    for entry in saved_schedule():
+                        if entry["time"] == fired[-5:] and today in entry["days"] and not entry["paused"]:
+                            note("A timer at %s was skipped: LED Studio is paused" % entry["time"])
+                continue
             memory = recall()
             if memory.get("sleep_at") and time.time() >= memory["sleep_at"]:
                 try:
@@ -3169,6 +3190,8 @@ def health():
         if not SCENE.get("alive", True):  # noqa: F821
             return
         turn += 1
+        if paused():
+            continue                                # the lights are their own apps' while paused
         try:
             for c in list(CONTROLLERS):
                 if getattr(c, "gen1", False) and c._flashing():
@@ -3637,6 +3660,8 @@ def split_frames(raw):
 def studio_preview(raw, fps, expected=None, room=None, *, session="", update=False):
     """Shows a design from the studio on the tree by streaming it. Nothing is stored on the controllers."""
     check_map(expected)
+    if paused():
+        raise StudioError(PAUSED_TEXT)
     if not CONTROLLERS:
         raise StudioError("The lights have not been set up yet.")
     setup = CONTROLLERS
@@ -4225,6 +4250,8 @@ def map_start(controllers, steps, level, kind, asked=None, lead=None, owner="", 
     """Takes the lights and starts showing `steps` on them: the code ("flash"), or how far the mapping has got
     ("show"). A flash waits for nothing but another flash; a showing gives way to either, and what was playing
     before the first of them is remembered through all of them, to carry on with when the last is over."""
+    if paused():
+        raise StudioError(PAUSED_TEXT)
     def called_off():
         stopped, session, when = MAPPING.get("stopped", (None, None, 0))
         return asked is not None and controllers == stopped and session == owner and when >= asked
@@ -4907,6 +4934,8 @@ def stop_locator():
 
 def start_locator(c, owner, block):
     global LOCATOR
+    if paused():
+        raise StudioError(PAUSED_TEXT)
     with MAPPING["lock"]:
         if MAPPING.get("starting") or (MAPPING["thread"] and MAPPING["thread"].is_alive()):
             raise StudioError("Finish camera mapping before selecting LEDs.")
@@ -6293,6 +6322,8 @@ def setup_status():
 def apply_action(path, body, current=None):
     """Does what one request from the mobile view asks. Returns the problems it met (usually none), or None if
     the request makes no sense. Timers use it too, and server.py calls it to repeat an action on synced scenes."""
+    if paused() and path not in ("/api/hide", "/api/favorite"):
+        return [PAUSED_TEXT]
     if path == "/api/play" and isinstance(body.get("id"), str) and DESIGN_ID.match(body["id"]):
         if "library" in body and not isinstance(body["library"], bool):
             return None
@@ -6994,6 +7025,21 @@ def move_design(was, now):
         remember_background(**changes)
 
 
+def set_paused(on):
+    """server.py has just paused LED Studio, or resumed it. Pausing ends the feed but remembers what played, so
+    resuming carries on with it, unless the lights were switched off in their own app in the meantime (resume())."""
+    if on:
+        with ACTION:
+            playing = STREAMER.feeding()
+            STREAMER.stop(keep=True)                    # keep=True: still what to carry on with
+            stop_locator()
+        note("Paused%s: the lights are left to their own apps" % (" while playing" if playing else ""))
+    else:
+        note("Resumed")
+        if CONTROLLERS and SCENE.get("alive", True):  # noqa: F821
+            threading.Thread(target=resume, daemon=True).start()
+
+
 def start():
     """Called by server.py once this scene's engine is loaded."""
     global CLOCK_THREAD
@@ -7012,6 +7058,8 @@ def start():
                 c.put_back_after_a_crash()
 
     def carry_on():
+        if paused():
+            return                                      # resuming later carries on (set_paused)
         going = bool(recall().get("playing"))           # a design was left playing: it carries on in a moment
         for c in startup_devices:
             if c.kind == "hue" or (c.kind == "govee" and not going):
