@@ -4,6 +4,8 @@
 //  2. on four-color (RGBW) lights, its white LED: runs of five lights by turns the white LED alone and the same
 //     white made from red, green and blue. When the two runs look alike, it fits. Balance first: step 2 compares
 //     the white LED with red, green and blue as balanced.
+// What is chosen can be copied to other Twinkly devices, in this scene and in others: lights of the same kind are
+// often alike (see copy_calibration in server.py).
 
 function make(tag, props, ...kids) {
   const e = Object.assign(document.createElement(tag), props || {});
@@ -28,8 +30,9 @@ export function saveWhite(scene, device, change) {
 const TESTS = [['#8000ff', 'Purple'], ['#c040ff', 'Violet'], ['#ff40c0', 'Pink'], ['#ff8000', 'Orange'],
   ['#ffd000', 'Yellow'], ['#00c0b0', 'Teal'], ['#ffffff', 'White']];
 
-// Opens the calibration for one device. Resolves the saved settings, or null if it was cancelled.
-export function openWhiteCalibration(scene, device) {
+// Opens the calibration for one device. others: [{ scene, device }], the other Twinkly devices it can be copied to.
+// Resolves the saved settings (with copied and failed when it was copied), or null if it was cancelled.
+export function openWhiteCalibration(scene, device, others = []) {
   return new Promise((resolve) => {
     const white = device.white ? Object.assign({ on: true, kelvin: 3000, gain: 1, amount: 1 }, device.white) : null;
     const balance = Object.assign({ red: 1, green: 1, blue: 1 }, device.balance || {});
@@ -80,6 +83,37 @@ export function openWhiteCalibration(scene, device) {
     custom.addEventListener('input', () => choose(custom.value));
     picks.append(custom);
 
+    // Copy to other devices: a tick for each, under the name of its scene when there are several.
+    const ticks = [];
+    const copyBox = make('div', { className: 'white-copy', hidden: true });
+    const copyOpen = others.length ? make('button', { type: 'button', textContent: 'Copy to other devices…' }) : null;
+    if (copyOpen) {
+      copyOpen.setAttribute('aria-expanded', 'false');
+      copyBox.append(make('p', { textContent: 'Saving also gives the devices ticked here this color balance' + (white
+        ? ', and those with a white LED its color, brightness and share. Whether each uses its white LED stays as it is.'
+        : '. The white LED of four-color lights keeps its own calibration.') }));
+      const scenes = new Set(others.map(o => o.scene.id));
+      let last = null;
+      for (const o of others) {
+        if (scenes.size > 1 && o.scene.id !== last) { copyBox.append(make('h4', { textContent: o.scene.name })); }
+        last = o.scene.id;
+        const tick = make('input', { type: 'checkbox' });
+        tick.addEventListener('change', copyLabel);
+        ticks.push({ tick, to: { scene: o.scene.id, target: o.device.target } });
+        const what = white && !o.device.white ? ' · color balance only' : '';
+        copyBox.append(make('label', { className: 'tick' }, tick, make('span', { textContent: o.device.name + what })));
+      }
+      copyOpen.addEventListener('click', () => {
+        copyBox.hidden = !copyBox.hidden;
+        copyOpen.setAttribute('aria-expanded', String(!copyBox.hidden));
+      });
+    }
+    const copyTo = () => ticks.filter(t => t.tick.checked).map(t => t.to);
+    function copyLabel() {
+      const n = copyTo().length;
+      save.textContent = n ? `Save and copy to ${n}` : 'Save';
+    }
+
     const note = make('p', { className: 'note' });
     note.setAttribute('role', 'status');
     const testColor = make('button', { type: 'button', textContent: 'Show color on the lights' });
@@ -96,6 +130,7 @@ export function openWhiteCalibration(scene, device) {
       white ? make('p', { textContent: 'The lights show runs of five: the white LED alone, which stays the same, and the same white made from red, green and blue (RGB). The first two sliders change only the RGB runs. When both runs look alike, the sliders say what your white LED is like.' }) : null,
       white ? kelvin.row : null, white ? gain.row : null, white ? amount.row : null,
       white ? make('div', { className: 'white-actions' }, testWhite) : null,
+      copyOpen ? make('div', { className: 'white-actions white-copy-open' }, copyOpen) : null, copyBox,
       note, make('div', { className: 'dialog-buttons' }, cancel, save));
     const root = make('div', { className: 'dialog' }, card);
     root.setAttribute('role', 'dialog');
@@ -152,7 +187,8 @@ export function openWhiteCalibration(scene, device) {
       if (busy) { return; }
       busy = save.disabled = true;
       tell('Saving…');
-      try { close(await saveWhite(scene, device, values())); }
+      const to = copyTo();
+      try { close(await saveWhite(scene, device, Object.assign(values(), to.length ? { copyTo: to } : {}))); }
       catch (err) { tell(err.message || 'Could not save the calibration.', 'bad'); }
       finally { busy = save.disabled = false; }
     });

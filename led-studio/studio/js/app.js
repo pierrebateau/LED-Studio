@@ -849,7 +849,7 @@ function whiteControls(scene, device) {
     : 'Balance red, green and blue with a test on the lights, so colors look as they do on screen.';
   if (!device.white) {
     calibrate.addEventListener('click', async () => {
-      const result = await openWhiteCalibration(scene, device);
+      const result = await openWhiteCalibration(scene, device, calibrationPeers(scene, device));
       if (!result) { return; }
       try { await whiteSaved(scene, device, result, 'colors calibrated. The designs are drawn again for it.'); }
       finally { ++rateWrite; }
@@ -874,13 +874,20 @@ function whiteControls(scene, device) {
     }
   });
   calibrate.addEventListener('click', async () => {
-    const result = await openWhiteCalibration(scene, device);
+    const result = await openWhiteCalibration(scene, device, calibrationPeers(scene, device));
     if (!result) { return; }
     try { await saved(result, 'calibrated. The designs are drawn again for it.'); }
     finally { ++rateWrite; }
   });
   return [el('label', { className: 'tick dev-white', title: 'Mixes the white LED into every color: warm whites and pastels come out fuller. Off, it is only used for whites chosen in kelvin in the Effect Wizard.' },
     tick, 'White LED'), calibrate];
+}
+
+// The other Twinkly devices a calibration can be copied to: those of this scene, then those of the other scenes.
+function calibrationPeers(scene, device) {
+  const list = [scenes.list.find(s => s.id === scene.id) || scene, ...scenes.list.filter(s => s.id !== scene.id)];
+  return list.flatMap(s => (s.frameRates?.devices || [])
+    .filter(d => !(s.id === scene.id && d.target === device.target)).map(d => ({ scene: s, device: d })));
 }
 
 async function whiteSaved(scene, device, result, text) {
@@ -897,6 +904,16 @@ async function whiteSaved(scene, device, result, text) {
   const note = $('#device-note');
   note.className = 'note good';
   note.textContent = device.name + ' · ' + text;
+  if (result.copied || result.failed) {
+    // Copied to other devices: each scene saved its own and draws its designs again; read them all back.
+    const names = list => list.map(d => d.name).join(', ');
+    if (result.copied.length) { note.textContent += ' Copied to ' + names(result.copied) + '.'; }
+    if (result.failed.length) {
+      note.className = 'note bad';
+      note.textContent += ' Could not copy to ' + result.failed.map(d => d.name + ' (' + d.error + ')').join(', ') + '.';
+    }
+    await loadScenes();
+  }
 }
 
 // The effects a Twinkly controller keeps in its own memory (put there by the Twinkly app or by LED Studio): read
