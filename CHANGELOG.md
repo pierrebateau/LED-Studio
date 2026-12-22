@@ -2,6 +2,10 @@
 
 ## LED Studio v1.392 BETA9
 
+### Updates
+
+- **Effects that come with LED Studio are now brought up to date with it.** When a new version changes one of them, the server puts the new version in place the next time it starts, but only if you have not changed that effect yourself: one you edited and saved stays exactly as it is, and one you deleted stays deleted. This works for the Windows setup, the container and the Linux and Mac downloads (their update steps have one extra `tar` line). Studio then draws those effects again for your phone.
+
 ### Phone
 
 - **One color for all lights**: the new **Color** tab on your phone puts every light of the scene in one color. Tap one of the colors, or choose your own with **Your own color**; the lights fade over to it. It uses each device's white LED and color balance as calibrated, brightness works as usual, and scenes in sync take the same color. After switching the lights off and on, or restarting LED Studio, the color comes back.

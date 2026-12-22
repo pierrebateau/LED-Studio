@@ -95,6 +95,8 @@ RETRY_TIMEOUT = 2.5         # ...and for one that did not answer last time, when
 DATA = SCENE["data"]                               # noqa: F821
 STUDIO = os.path.join(HERE, "studio")               # LED Studio's page, its effects and the ones made in it
 MY_EFFECTS = os.path.join(STUDIO, "my-effects")
+BUNDLED_EFFECTS = os.path.join(STUDIO, "bundled-effects")    # an installed copy's effects as they came with it (setup, container)
+SHIPPED_EFFECTS = os.path.join(STUDIO, "effects-shipped.json")  # every version of them that ever came with LED Studio
 LAYOUT = SCENE["layout"]                           # noqa: F821  the lights' 3D mapping: one copy, used by both pages
 LAYOUT_BACKUPS = os.path.join(os.path.dirname(os.path.abspath(LAYOUT)), "layout-backups")
 PREVIEWS = os.path.join(DATA, "previews")
@@ -7980,6 +7982,54 @@ def tidy_deleted():
             pass
 
 
+# ---------- effects that came with LED Studio are brought up to date with it ----------
+# An update adds the effects that come with it where they are missing, and leaves the ones there alone: they may have
+# been changed by their owner. A copy that is still exactly a version that came with LED Studio (effects-shipped.json
+# knows every one, see tools/effects_shipped.py) was not changed, so it is replaced by the new version. The new
+# versions are in bundled-effects, which the Windows setup, the container and the downloads bring along; running
+# from the repository there is none, and git itself keeps my-effects up to date.
+
+def shipped_mark(data):
+    """An effect's fingerprint, the same whatever line endings it was unpacked with (as tools/effects_shipped.py)."""
+    return hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest()[:32]
+
+
+def update_shipped_effects(mine=None, bundled=None, shipped=None):
+    """Puts the new version of every effect that came with LED Studio in place of an older one that its owner has
+    not changed. Returns the names of those brought up to date."""
+    mine, bundled, shipped = mine or MY_EFFECTS, bundled or BUNDLED_EFFECTS, shipped or SHIPPED_EFFECTS
+    try:
+        with open(shipped, encoding="utf-8") as f:
+            known = json.load(f)["effects"]
+        names = [n for n in os.listdir(bundled) if n.endswith(".js") and EFFECT_NAME.match(n[:-3])]
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+    done = []
+    with DELETED_LOCK:
+        for file in sorted(names):
+            path = os.path.join(mine, file)
+            try:
+                with open(os.path.join(bundled, file), "rb") as f:
+                    new = f.read()
+                with open(path, "rb") as f:
+                    old = f.read()
+            except OSError:
+                continue                                # not there (new, or deleted by its owner): not ours to add here
+            was = shipped_mark(old)
+            if was == shipped_mark(new) or was not in known.get(file[:-3], ()):
+                continue                                # up to date already, or changed by its owner
+            try:
+                with open(path + ".tmp", "wb") as f:
+                    f.write(new)
+                swap_in(path + ".tmp", path)
+                done.append(file[:-3])
+            except OSError as e:
+                note('The effect "%s" could not be brought up to date (%s)' % (file[:-3], e.__class__.__name__))
+    if done:
+        note("Brought up to date with LED Studio: %d effects (%s)" % (len(done), logbook.safe(", ".join(done), 300)))
+    return done
+
+
 def tidy_renamed():
     """Takes an effect that came under an old name over to its new one: the old file goes (if it is the stock
     one), and what the mobile view had for it (the design, its settings, its place among the favorites, in the
@@ -8076,6 +8126,7 @@ def start():
     """Called by server.py once this scene's engine is loaded."""
     global CLOCK_THREAD
     tidy_renamed()
+    update_shipped_effects()
     tidy_deleted()
     adopt_marks()
     redraw_soon()                                   # (a calibration changed just before the server last stopped)

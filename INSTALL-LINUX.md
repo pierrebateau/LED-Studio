@@ -72,11 +72,12 @@ journalctl -u led-studio -n 100 --no-pager
 cd ~
 wget -O LED-Studio-v1.392-BETA8-Linux.tar.gz https://github.com/Kloozek09/LED-Studio/releases/download/v1.392-BETA8/LED-Studio-v1.392-BETA8-Linux.tar.gz
 tar -xzf LED-Studio-v1.392-BETA8-Linux.tar.gz --exclude='led-studio/studio/my-effects'
+tar -xzf LED-Studio-v1.392-BETA8-Linux.tar.gz --transform 's,^led-studio/studio/my-effects,led-studio/studio/bundled-effects,' led-studio/studio/my-effects
 tar -xzf LED-Studio-v1.392-BETA8-Linux.tar.gz --skip-old-files
 sudo systemctl restart led-studio
 ```
 
-This assumes `led-studio` is in your home folder; if it is somewhere else, run it from the folder that holds it. The first `tar` line brings the program up to date. The second adds any new effects without touching the ones you already have (one you deleted in LED Studio is taken away again when the server starts). Your lights' setup, effects, scenes and settings are kept.
+This assumes `led-studio` is in your home folder; if it is somewhere else, run it from the folder that holds it. The first `tar` line brings the program up to date. The second puts the effects as they come with LED Studio aside, in `bundled-effects`: when the server starts, every effect you have not changed is brought up to date from there. The third adds any new effects without touching the ones you already have (one you deleted in LED Studio is taken away again when the server starts). Your lights' setup, effects, scenes and settings are kept.
 
 ## Remove
 

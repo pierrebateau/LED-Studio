@@ -23,7 +23,7 @@ if (-not $beta -or $beta -cne $setupBeta) { throw 'Set the same BETA number in s
 Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
 $payload = Join-Path $here 'setup\payload.zip'
 if (Test-Path $payload) { Remove-Item $payload -Force }
-$wanted = @('server.py', 'engine.py', 'dtls_psk.py', 'hue.py', 'govee.py', 'catalog.py', 'catalog.json', 'wiring.py', 'secure.py', 'logbook.py', 'index.html', 'lock.html', 'mapview.js', 'effect-worker.js', 'studio/index.html', 'studio/app.css', 'studio/categories-default.json', 'studio/hue-palettes.json')
+$wanted = @('server.py', 'engine.py', 'dtls_psk.py', 'hue.py', 'govee.py', 'catalog.py', 'catalog.json', 'wiring.py', 'secure.py', 'logbook.py', 'index.html', 'lock.html', 'mapview.js', 'effect-worker.js', 'studio/index.html', 'studio/app.css', 'studio/categories-default.json', 'studio/hue-palettes.json', 'studio/effects-shipped.json')
 # From these folders only what is committed goes in: an effect made while trying things out, or any other file
 # that is only on this PC, stays here.
 $root = Split-Path $here -Parent
@@ -34,6 +34,11 @@ $zip = [System.IO.Compression.ZipFile]::Open($payload, 'Create')
 try {
   foreach ($name in $wanted) {
     [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, (Join-Path $source ($name -replace '/', '\')), $name, 'Optimal')
+    # Each effect also goes in as it came, in bundled-effects: that folder is the program's, so it is written over
+    # on every update, and the server brings each effect its owner has not changed up to date from it.
+    if ($name -like 'studio/my-effects/*') {
+      [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, (Join-Path $source ($name -replace '/', '\')), ('studio/bundled-effects/' + $name.Substring('studio/my-effects/'.Length)), 'Optimal')
+    }
   }
 } finally { $zip.Dispose() }
 

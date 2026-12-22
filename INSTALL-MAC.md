@@ -58,11 +58,12 @@ The server starts when you log in. For a Mac that should come back by itself aft
 cd ~
 curl -fL -o LED-Studio-v1.392-BETA8-macOS.tar.gz https://github.com/Kloozek09/LED-Studio/releases/download/v1.392-BETA8/LED-Studio-v1.392-BETA8-macOS.tar.gz
 tar -xzf LED-Studio-v1.392-BETA8-macOS.tar.gz --exclude='led-studio/studio/my-effects'
+tar -xzf LED-Studio-v1.392-BETA8-macOS.tar.gz -s ',^led-studio/studio/my-effects,led-studio/studio/bundled-effects,' led-studio/studio/my-effects
 tar -xzkf LED-Studio-v1.392-BETA8-macOS.tar.gz
 launchctl kickstart -k gui/$(id -u)/com.led-studio.server
 ```
 
-The first `tar` line brings the program up to date. The second adds any new effects without touching the ones you already have (one you deleted in LED Studio is taken away again when the server starts). Your lights' setup, effects, scenes and settings are kept.
+The first `tar` line brings the program up to date. The second puts the effects as they come with LED Studio aside, in `bundled-effects`: when the server starts, every effect you have not changed is brought up to date from there. The third adds any new effects without touching the ones you already have (one you deleted in LED Studio is taken away again when the server starts). Your lights' setup, effects, scenes and settings are kept.
 
 ## Remove
 

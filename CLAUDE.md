@@ -87,6 +87,15 @@ Effect Wizard takes the white LED to be. The way to the lights:
   files that still have their `// After the Hue ...` line are written; one changed by hand is left alone
   (`--check` lists it). The Effect Wizard's Hue palette picker (`studio/js/hue-palettes.js`) reads the same JSON.
 
+## Effects that come with LED Studio
+
+- `studio/effects-shipped.json` holds a fingerprint of every version of every effect in `studio/my-effects` that has
+  ever been shipped. At start-up `update_shipped_effects` (engine.py) replaces an effect that is still exactly one of
+  those versions with the one in `studio/bundled-effects` (packed by windows/build.ps1, the container and the Linux/Mac
+  update steps); an effect its owner changed, or deleted, is left alone.
+- After changing or adding an effect run `python tools/effects_shipped.py --write` (the list only grows);
+  `tools/test_shipped_effects.py` fails until it is done. After `tools/hue_effects.py --write`, run it too.
+
 ## Rules
 
 - Engine only uses everyday controller requests (login, read effects/map, choose effect, mode, brightness,
